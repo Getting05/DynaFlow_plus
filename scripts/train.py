@@ -15,6 +15,7 @@ def main() -> None:
     parser.add_argument("--resume", type=str, default=None, help="Optional checkpoint .pt to resume")
     parser.add_argument("--total-iters", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
+    parser.add_argument("--solver-iterations", type=int, default=None)
     parser.add_argument("--train-cache", type=str, default=None)
     parser.add_argument("--eval-cache", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default=None)
@@ -29,6 +30,8 @@ def main() -> None:
         cfg.train.num_envs = args.num_envs
         cfg.train.collect_num_envs = args.num_envs
         cfg.train.policy_batch_size = args.num_envs
+    if args.solver_iterations is not None:
+        cfg.sim.solver_iterations = args.solver_iterations
     if args.train_cache is not None:
         cfg.data.train_cache = args.train_cache
     if args.eval_cache is not None:
