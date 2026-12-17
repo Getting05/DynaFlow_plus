@@ -7,10 +7,11 @@ from typing import Sequence
 
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
+import torch
 from tqdm import tqdm
 
 from dynaflow_plus.sim.coords import build_keypoint_condition, encode_segment
-from dynaflow_plus.sim.mjx_env import G1MJXEnv
+from dynaflow_plus.sim.real_env import G1RealEnv
 
 
 def _so3_log(R: np.ndarray) -> np.ndarray:
@@ -19,7 +20,6 @@ def _so3_log(R: np.ndarray) -> np.ndarray:
 
 
 def _quat_wxyz_to_rotmat_np(q: np.ndarray) -> np.ndarray:
-    # scipy uses xyzw
     q_xyzw = np.concatenate([q[:, 1:4], q[:, 0:1]], axis=-1)
     return Rotation.from_quat(q_xyzw).as_matrix().astype(np.float32)
 
@@ -54,7 +54,6 @@ def _resample_and_differentiate(
     t_src = np.arange(T_src, dtype=np.float64) / src_fps
     t_dst = np.minimum(np.arange(n, dtype=np.float64) * dt, t_src[-1])
 
-    # Linear interpolation for positions & joint angles
     idx_hi = np.clip(np.searchsorted(t_src, t_dst, side="right"), 1, T_src - 1)
     idx_lo = idx_hi - 1
     alpha = ((t_dst - t_src[idx_lo]) / np.maximum(t_src[idx_hi] - t_src[idx_lo], 1e-12))[:, None]
@@ -62,7 +61,6 @@ def _resample_and_differentiate(
     p = ((1.0 - alpha) * root_pos[idx_lo] + alpha * root_pos[idx_hi]).astype(np.float32)
     j = ((1.0 - alpha) * joint_pos[idx_lo] + alpha * joint_pos[idx_hi]).astype(np.float32)
 
-    # SLERP for root orientation
     q_cont = _fix_quat_continuity(root_quat_wxyz.astype(np.float64))
     q_xyzw = np.concatenate([q_cont[:, 1:4], q_cont[:, 0:1]], axis=-1)
     slerp = Slerp(t_src, Rotation.from_quat(q_xyzw))
@@ -70,17 +68,14 @@ def _resample_and_differentiate(
     q_dst_wxyz = np.concatenate([q_dst_xyzw[:, 3:4], q_dst_xyzw[:, 0:3]], axis=-1)
     q_dst_wxyz = _fix_quat_continuity(q_dst_wxyz).astype(np.float32)
 
-    # Velocities in MuJoCo freejoint convention:
-    # qvel[0:3] = world linear vel, qvel[3:6] = body-local angular vel, qvel[6:35] = joint vel
     v_world = np.gradient(p, dt, axis=0).astype(np.float32)
     qd = np.gradient(j, dt, axis=0).astype(np.float32)
 
-    R = _quat_wxyz_to_rotmat_np(q_dst_wxyz)  # body->world
+    R = _quat_wxyz_to_rotmat_np(q_dst_wxyz)
     w_world = np.zeros_like(p, dtype=np.float32)
     w_world[1:-1] = _so3_log(np.einsum("tij,tkj->tik", R[2:], R[:-2])) / (2.0 * dt)
     w_world[0] = _so3_log((R[1] @ R[0].T)[None])[0] / dt
     w_world[-1] = _so3_log((R[-1] @ R[-2].T)[None])[0] / dt
-    # Convert world angular vel to body-local angular vel: w_local = R^T @ w_world
     w_local = np.einsum("tji,tj->ti", R, w_world).astype(np.float32)
 
     qpos = np.concatenate([p, q_dst_wxyz, j], axis=-1).astype(np.float32)
@@ -125,7 +120,7 @@ def load_bones_seed_g1_csv(
 def build_motion_cache(
     csv_files: Sequence[str | Path],
     out_path: str | Path,
-    env: G1MJXEnv,
+    env: G1RealEnv,
     fmt: str = "headerless_30hz",
     bin_frames: int = 50,
     kp_lookahead: int = 7,
@@ -133,8 +128,6 @@ def build_motion_cache(
     bones_euler_seq: str = "xyz",
 ) -> Path:
     """Preprocess motion CSVs into a single 50Hz FK-cached .npz library with normalization stats."""
-    import jax.numpy as jnp
-
     qpos_list, qvel_list = [], []
     body_list, kp_pos_list, kp_vel_list, cov_list = [], [], [], []
     clip_names, clip_lens = [], []
@@ -191,7 +184,6 @@ def build_motion_cache(
 
     frame_to_clip = np.repeat(np.arange(len(clip_len), dtype=np.int32), clip_len)
 
-    # 1-second bins per clip
     bin_starts_l, bin_ends_l, bin_clips_l = [], [], []
     frame_to_bin = np.zeros(num_frames, dtype=np.int32)
     for c_idx in range(len(clip_len)):
@@ -212,38 +204,37 @@ def build_motion_cache(
     bin_ends = np.asarray(bin_ends_l, dtype=np.int32)
     bin_clips = np.asarray(bin_clips_l, dtype=np.int32)
 
-    # Compute normalization statistics on up to 20,000 uniformly sampled frames
     rng = np.random.default_rng(0)
     sample_n = min(20000, num_frames)
     sample_idx = rng.choice(num_frames, size=sample_n, replace=False)
     sample_clips = frame_to_clip[sample_idx]
     sample_ends = clip_end[sample_clips]
 
-    # Sample H=5 heading-frame segments
     offsets_h = np.arange(1, 6, dtype=np.int32)[None, :]
     seg_idx = np.minimum(sample_idx[:, None] + offsets_h, sample_ends[:, None])
-    seg_enc = np.asarray(
-        encode_segment(
-            jnp.asarray(qpos_all[seg_idx]),
-            jnp.asarray(qvel_all[seg_idx]),
-            jnp.asarray(qpos_all[sample_idx]),
-        )
-    )  # (sample_n, 5, 73)
+    with torch.no_grad():
+        seg_enc = encode_segment(
+            torch.from_numpy(qpos_all[seg_idx]),
+            torch.from_numpy(qvel_all[seg_idx]),
+            torch.from_numpy(qpos_all[sample_idx]),
+        ).numpy()
     flow_flat = seg_enc.reshape(-1, seg_enc.shape[-1])
     flow_mean = flow_flat.mean(axis=0).astype(np.float32)
     flow_std = np.maximum(flow_flat.std(axis=0), 0.05).astype(np.float32)
 
-    # Sample keypoint targets at +kp_lookahead steps in heading frame
     kp_idx = np.minimum(sample_idx + kp_lookahead, sample_ends)
-    ones_mask = jnp.ones((sample_n, kp_pos_all.shape[1]), dtype=jnp.float32)
-    c_raw = np.asarray(
-        build_keypoint_condition(
-            jnp.asarray(kp_pos_all[kp_idx]),
-            jnp.asarray(kp_vel_all[kp_idx]),
-            jnp.asarray(qpos_all[sample_idx]),
-            ones_mask,
+    ones_mask = torch.ones((sample_n, kp_pos_all.shape[1]), dtype=torch.float32)
+    with torch.no_grad():
+        c_raw = (
+            build_keypoint_condition(
+                torch.from_numpy(kp_pos_all[kp_idx]),
+                torch.from_numpy(kp_vel_all[kp_idx]),
+                torch.from_numpy(qpos_all[sample_idx]),
+                ones_mask,
+            )
+            .numpy()
+            .reshape(sample_n, kp_pos_all.shape[1], 7)[..., :6]
         )
-    ).reshape(sample_n, kp_pos_all.shape[1], 7)[..., :6]  # (sample_n, 6, 6)
     kp_mean = c_raw.mean(axis=0).astype(np.float32)
     kp_std = np.maximum(c_raw.std(axis=0), 0.05).astype(np.float32)
 

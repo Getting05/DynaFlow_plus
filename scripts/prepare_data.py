@@ -7,7 +7,7 @@ from pathlib import Path
 
 from dynaflow_plus.config import SimConfig
 from dynaflow_plus.data.converters import build_motion_cache
-from dynaflow_plus.sim.mjx_env import G1MJXEnv
+from dynaflow_plus.sim.real_env import G1RealEnv
 
 
 def main() -> None:
@@ -20,7 +20,7 @@ def main() -> None:
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
-    env = G1MJXEnv(SimConfig(), project_root=root)
+    env = G1RealEnv(SimConfig(backend="cpu"), project_root=root, device="cpu")
 
     if args.dataset == "single_lafan1":
         in_dir = Path(args.input_dir or "/root/code/supermimic_vibed/data/lafan1_g1")
@@ -43,7 +43,7 @@ def main() -> None:
         out = Path(args.out or root / "data/amass_heldout_50hz.npz")
         fmt = "headerless_30hz"
     else:
-        in_dir = Path(args.input_dir or "/root/code/dynaflow_plus/data/bones_seed_raw")
+        in_dir = Path(args.input_dir or str(root / "data/bones_seed_raw"))
         files = sorted(in_dir.rglob("*.csv"))
         out = Path(args.out or root / "data/bones_seed_50hz.npz")
         fmt = "bones_120hz"

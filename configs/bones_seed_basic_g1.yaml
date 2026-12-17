@@ -4,6 +4,8 @@ sim:
   control_dt: 0.02
   n_substeps: 4
   action_clip: 1.0
+  backend: auto
+  solver_iterations: 10
 
 data:
   train_cache: data/bones_seed_basic_50hz.npz
@@ -25,13 +27,43 @@ model:
   ema_decay: 0.995
   target_critic_tau: 0.05
 
+world_model:
+  representation: gencoord
+  hidden_dims: [2048, 2048, 2048]
+  lr: 2.0e-4
+  use_muon: true
+  grad_clip_norm: 1.0
+  horizon: 8
+  batch_size: 2048
+  num_batches: 10
+  nominal_error_root_pos: 0.01
+  nominal_error_root_ori: 0.02
+  nominal_error_joint_pos: 0.1
+  nominal_error_joint_vel: 3.14
+
+replay:
+  buffer_size: 1000
+
 train:
-  experiment_name: dynaflow_plus_bones_seed_basic_g1
+  experiment_name: dynaflow_plus_wm_bones_seed_basic_g1
   output_dir: checkpoints
   seed: 42
   num_envs: 512
+  collect_num_envs: 512
+  policy_batch_size: 512
   n_chunks: 4
   advance_steps: 5
+  collect_steps_per_iter: 5
+  wm_updates_per_iter: 1
+  policy_updates_per_iter: 1
+  warmup_collect_steps: 32
+  wm_warmup_updates: 50
+  collect_explore_noise: 0.0
+  collect_mixed_mode_prob: 0.0
+  detach_future_chunks: true
+  state_grad_decay: 1.0
+  use_bf16: true
+  use_torch_compile: false
   max_episode_steps: 500
   term_height_err: 0.35
   term_tilt_deg: 60.0

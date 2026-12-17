@@ -1,65 +1,38 @@
-# DynaFlow+ (Unitree G1 29-DoF Reproduction)
+# DynaFlow+ with SuperMimic Differentiable World Model (Unitree G1 29-DoF)
 
-Reproduction of **DynaFlow+**: *Unifying Humanoid Motion Tracking and Generation via Dynamics-Embedded Flow Matching* (Kang et al., arXiv:2612.22298v1) in **JAX + Flax NNX + MuJoCo MJX**, incorporating **Return-Based Adaptive Sampling** ported from SuperMimic (`HybridRobotics/supermimic`).
+DynaFlow+ (*Unifying Humanoid Motion Tracking and Generation via Dynamics-Embedded Flow Matching*, Kang et al.) migrated from JAX/MJX to **PyTorch + `mujoco_warp` + SuperMimic-style Differentiable World Model** (`HybridRobotics/supermimic`).
 
-## Environment
+## Architecture Overview
 
-```bash
-cd /root/code/dynaflow_plus
-source .venv/bin/activate
-```
-
-## Directory Layout
-
-- `assets/g1/`: Self-contained Unitree G1 29-DoF meshes and MJX-optimized `g1_29dof_mjx.xml` + `scene.xml` (200 Hz Euler+Newton, `iterations=1`, `eulerdamp=disable`, primitive floor contacts, 6 keypoint sites, implicit PD actuators).
-- `src/dynaflow_plus/sim/`: G1 constants, FP32 heading-frame coordinate transforms (`coords.py`), differentiable MJX environment (`mjx_env.py`).
-- `src/dynaflow_plus/data/`: 30 Hz (LAFAN1/AMASS) & 120 Hz (BONES-SEED) → 50 Hz FK-cached converters, GPU-resident `MotionLibJAX`, and SuperMimic `ReturnSampler`.
-- `src/dynaflow_plus/models/`: Action-chunking `DynaFlowPolicy` (DiT1d, $H=5$) and state-only `ValueNet` $V_\psi(\hat{s}_k, S^{\text{ref}}_k)$.
-- `src/dynaflow_plus/training/`: Multi-chunk scan rollout ($n=4, N=20$ with detached chunks 2–4 and per-step state/action gradient damping), truncated $\lambda$-return (Eq. 2), closed-loop window continuation, and `DynaFlowPlusTrainer`.
-- `src/dynaflow_plus/inference/`: `UnifiedController` supporting 1-step full-body tracking ($t_0=1, m=\mathbf{1}$), sparse keypoint Euler ODE integration (1/3/5/6-pt, $t_0=0$), and unconditional generation ($t_0=0, m=\mathbf{0}$).
-- `src/dynaflow_plus/eval/`: Tracking (SR/MPJPE/G-MPJPE), Sparse (SR/MPKPE/G-MPKPE), Unconditional (Survival + Naeem Coverage & Density, nominal & 3 m/s perturbed), and headless EGL MP4 video rendering.
-
-## Data Preparation
-
-```bash
-# LAFAN1 (40 clips) & AMASS (763 train / 219 held-out)
-.venv/bin/python scripts/prepare_data.py --dataset lafan1
-.venv/bin/python scripts/prepare_data.py --dataset amass_train
-.venv/bin/python scripts/prepare_data.py --dataset amass_heldout
-
-# BONES-SEED G1 29-DoF (24,372 clips, 55.8 h)
-JAX_PLATFORMS=cpu .venv/bin/python scripts/prepare_bones_seed.py \
-  --input-dir data/bones_seed_raw --out data/bones_seed_50hz.npz --workers 32
-```
+- **Real Physics Simulator (`src/dynaflow_plus/sim/real_env.py`)**: Vectorized `mujoco_warp` GPU simulator (with CPU MuJoCo fallback) executing `assets/g1/scene.xml` at 200 Hz (`n_substeps=4`, 50 Hz control) for on-policy experience collection and ground-truth evaluation.
+- **SuperMimic World Model (`src/dynaflow_plus/world_model/`)**:
+  - `GenCoordRepresentation`: 68-dim generalized-coordinate state `[z, g_b, v_b, w_b, q_j, qd_j]` with semi-implicit analytical integration (`substep_coeff = 0.625`).
+  - `Dynamics` + `G1WorldModel`: `(2048, 2048, 2048)` LN+GELU MLP predicting acceleration-level deltas `[dv_b, dw_b, dv_j]` with running FP32 `EmpiricalNormalization`, pure-PyTorch differentiable `TorchG1FK`, and analytic PD motor torques.
+  - `WorldModelLearner`: Supervised autoregressive multi-step MSE weighted by Bryson's Rule (`Muon` + `Adam`).
+- **Policy & Value (`src/dynaflow_plus/models/`, `src/dynaflow_plus/training/`)**:
+  - Action-chunking DiT1d `DynaFlowPolicy` ($H=5$) trained via $n=4$ ($N=20$) differentiable imagination rollouts through the frozen `G1WorldModel`, truncated $\lambda$-return, and `ValueNet`.
+  - `RealSimCollector` + `ReturnSampler` + GPU circular `ReplayBuffer`.
+- **Unified Inference (`src/dynaflow_plus/inference/controller.py`)**:
+  - 1-step full-body tracking ($t_0=1, m=\mathbf{1}$), sparse keypoint Euler ODE (1/3/5/6-pt, $t_0=0$), and unconditional generation ($t_0=0, m=\mathbf{0}$) using `G1WorldModel` for multi-step Euler integration.
 
 ## Training
 
 ```bash
 # Single-clip smoke test
-CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false \
-  .venv/bin/python -u scripts/train.py --config configs/smoke_single_clip.yaml
+CUDA_VISIBLE_DEVICES=0 python -u scripts/train.py --config configs/smoke_single_clip.yaml
 
-# AMASS unified policy (763 clips)
-CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false \
-  .venv/bin/python -u scripts/train.py --config configs/amass_g1.yaml
+# AMASS unified policy
+CUDA_VISIBLE_DEVICES=0 python -u scripts/train.py --config configs/amass_g1.yaml
 
-# BONES-SEED full-scale unified policy (24,372 clips, 55.8 h)
-CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false \
-  .venv/bin/python -u scripts/train.py --config configs/bones_seed_g1.yaml
-
-# Ablations (Table I)
-CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false \
-  .venv/bin/python -u scripts/train.py --config configs/amass_no_value.yaml
-CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false \
-  .venv/bin/python -u scripts/train.py --config configs/amass_no_continuation.yaml
+# BONES-SEED full-scale unified policy
+CUDA_VISIBLE_DEVICES=0 python -u scripts/train.py --config configs/bones_seed_g1.yaml
 ```
 
 ## Evaluation & Video Rendering
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false MUJOCO_GL=egl \
-  .venv/bin/python -u scripts/evaluate.py \
-  --ckpt checkpoints/<run_dir>/ckpts/latest.pkl \
+CUDA_VISIBLE_DEVICES=0 MUJOCO_GL=egl python -u scripts/evaluate.py \
+  --ckpt checkpoints/<run_dir>/ckpts/latest.pt \
   --eval-cache data/lafan1_50hz.npz \
   --tasks tracking sparse unconditional \
   --uncond-rollouts 1000 --euler-steps 3 \
@@ -67,8 +40,9 @@ CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false MUJOCO_GL=egl \
   --out-json outputs/eval_results.json
 ```
 
-## Unit Tests
+## Unit Tests & Gradient Sanity
 
 ```bash
-.venv/bin/pytest -v tests/
+pytest -v tests/
+python scripts/check_wm_grad.py
 ```

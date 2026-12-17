@@ -1,32 +1,40 @@
-"""End-to-end DynaFlow+ trainer in JAX + Flax NNX + Optax + MuJoCo MJX."""
+"""End-to-end DynaFlow+ trainer in PyTorch with SuperMimic-style Differentiable World Model."""
 
 from __future__ import annotations
 
+import copy
 import datetime
 import json
-import os
-import pickle
-import time
+import math
 from pathlib import Path
+import random
+import time
 
-import jax
-import jax.numpy as jnp
 import numpy as np
-import optax
-from flax import nnx
+import torch
+import torch.nn.functional as F
 import yaml
 
 from dynaflow_plus.config import Config
-from dynaflow_plus.data.motion_lib import MotionLibJAX
+from dynaflow_plus.data.motion_lib import MotionLibTorch
 from dynaflow_plus.models.policy import DynaFlowPolicy
 from dynaflow_plus.models.value import ValueNet
-from dynaflow_plus.sim.mjx_env import G1MJXEnv
+from dynaflow_plus.sim.real_env import G1RealEnv
+from dynaflow_plus.training.collector import RealSimCollector
 from dynaflow_plus.training.lambda_return import rollout_multi_chunk
-from dynaflow_plus.training.window_state import WindowContinuationManager
+from dynaflow_plus.world_model.dynamics import G1WorldModel
+from dynaflow_plus.world_model.replay_buffer import ReplayBuffer
+from dynaflow_plus.world_model.wm_learner import WorldModelLearner
+
+
+def resolve_device(device_spec: str) -> torch.device:
+    if device_spec == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_spec)
 
 
 class SimpleTBLogger:
-    """Lightweight TensorBoard scalar logger using tensorboard's pure-Python SummaryWriter or TFRecord."""
+    """Lightweight TensorBoard scalar + JSONL logger."""
 
     def __init__(self, log_dir: Path) -> None:
         self.log_dir = log_dir
@@ -34,11 +42,9 @@ class SimpleTBLogger:
         self.jsonl_path = self.log_dir / "metrics.jsonl"
         self._tb = None
         try:
-            from tensorboard.summary.writer.event_file_writer import EventFileWriter
-            from tensorboard.compat.proto import event_pb2, summary_pb2
-            self._event_writer = EventFileWriter(str(log_dir))
-            self._event_pb2 = event_pb2
-            self._summary_pb2 = summary_pb2
+            from torch.utils.tensorboard import SummaryWriter
+
+            self._writer = SummaryWriter(log_dir=str(log_dir))
             self._tb = True
         except Exception:
             self._tb = False
@@ -48,34 +54,16 @@ class SimpleTBLogger:
         with self.jsonl_path.open("a") as f:
             f.write(json.dumps(row) + "\n")
         if self._tb:
-            now = time.time()
-            vals = [
-                self._summary_pb2.Summary.Value(tag=k, simple_value=float(v))
-                for k, v in metrics.items()
-                if np.isfinite(v)
-            ]
-            ev = self._event_pb2.Event(
-                wall_time=now,
-                step=int(step),
-                summary=self._summary_pb2.Summary(value=vals),
-            )
-            self._event_writer.add_event(ev)
+            for k, v in metrics.items():
+                if math.isfinite(float(v)):
+                    self._writer.add_scalar(k, float(v), int(step))
 
     def close(self) -> None:
         if self._tb:
-            self._event_writer.close()
+            self._writer.close()
 
 
-def _tree_to_numpy(tree):
-    return jax.tree_util.tree_map(lambda x: np.asarray(x), tree)
-
-
-def _tree_to_jax(tree):
-    return jax.tree_util.tree_map(lambda x: jnp.asarray(x), tree)
-
-
-def build_models(cfg: Config, seed: int) -> tuple[DynaFlowPolicy, ValueNet]:
-    rngs = nnx.Rngs(default=seed)
+def build_policy_and_value(cfg: Config, device: torch.device) -> tuple[DynaFlowPolicy, ValueNet]:
     policy = DynaFlowPolicy(
         flow_state_dim=cfg.model.flow_state_dim,
         obs_dim=cfg.model.obs_dim,
@@ -85,146 +73,193 @@ def build_models(cfg: Config, seed: int) -> tuple[DynaFlowPolicy, ValueNet]:
         n_heads=cfg.model.n_heads,
         depth=cfg.model.depth,
         action_clip=cfg.sim.action_clip,
-        rngs=rngs,
-    )
+    ).to(device)
     policy.initialize_weights()
 
     ref_win_dim = len(cfg.data.critic_lookahead_offsets) * 38
     value_net = ValueNet(
         in_dim=(cfg.model.obs_dim - cfg.model.act_dim) + ref_win_dim,
         hidden_dims=cfg.model.value_hidden_dims,
-        rngs=nnx.Rngs(default=seed + 1),
-    )
+    ).to(device)
     return policy, value_net
+
+
+def _make_cosine_warmup_scheduler(
+    optimizer: torch.optim.Optimizer,
+    base_lr: float,
+    warmup_steps: int,
+    total_steps: int,
+    end_ratio: float,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    warmup = max(1, min(warmup_steps, max(total_steps // 10, 1)))
+    total = max(total_steps, warmup + 1)
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup:
+            return 0.1 + 0.9 * (float(step) / float(warmup))
+        progress = min(1.0, float(step - warmup) / float(max(total - warmup, 1)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return end_ratio + (1.0 - end_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
 def save_checkpoint(
     ckpt_dir: Path,
     step: int,
     cfg: Config,
-    policy_params,
-    ema_policy_params,
-    value_params,
-    target_value_params,
-    policy_opt_state,
-    value_opt_state,
+    policy: DynaFlowPolicy,
+    ema_policy: DynaFlowPolicy,
+    value_net: ValueNet,
+    target_value_net: ValueNet,
+    world_model: G1WorldModel,
+    policy_opt: torch.optim.Optimizer,
+    value_opt: torch.optim.Optimizer,
+    policy_sched: torch.optim.lr_scheduler.LambdaLR,
+    value_sched: torch.optim.lr_scheduler.LambdaLR,
+    wm_optimizers: list[torch.optim.Optimizer],
     sampler_state: dict[str, np.ndarray],
-    motion_lib: MotionLibJAX,
+    motion_lib: MotionLibTorch,
 ) -> Path:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    path = ckpt_dir / f"ckpt_{step:07d}.pkl"
+    path = ckpt_dir / f"ckpt_{step:07d}.pt"
     payload = {
         "step": int(step),
         "config": cfg.to_dict(),
-        "policy_params": _tree_to_numpy(policy_params),
-        "ema_policy_params": _tree_to_numpy(ema_policy_params),
-        "value_params": _tree_to_numpy(value_params),
-        "target_value_params": _tree_to_numpy(target_value_params),
-        "policy_opt_state": _tree_to_numpy(policy_opt_state),
-        "value_opt_state": _tree_to_numpy(value_opt_state),
+        "policy": policy.state_dict(),
+        "ema_policy": ema_policy.state_dict(),
+        "value_net": value_net.state_dict(),
+        "target_value_net": target_value_net.state_dict(),
+        "world_model": world_model.state_dict(),
+        "policy_opt": policy_opt.state_dict(),
+        "value_opt": value_opt.state_dict(),
+        "policy_sched": policy_sched.state_dict(),
+        "value_sched": value_sched.state_dict(),
+        "wm_optimizers": [opt.state_dict() for opt in wm_optimizers],
         "sampler_state": sampler_state,
         "norm_stats": {
-            "flow_mean": np.asarray(motion_lib.flow_mean),
-            "flow_std": np.asarray(motion_lib.flow_std),
-            "kp_mean": np.asarray(motion_lib.kp_mean),
-            "kp_std": np.asarray(motion_lib.kp_std),
+            "flow_mean": motion_lib.flow_mean.detach().cpu().numpy(),
+            "flow_std": motion_lib.flow_std.detach().cpu().numpy(),
+            "kp_mean": motion_lib.kp_mean.detach().cpu().numpy(),
+            "kp_std": motion_lib.kp_std.detach().cpu().numpy(),
         },
     }
-    tmp = path.with_suffix(".pkl.tmp")
-    with tmp.open("wb") as f:
-        pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp = path.with_suffix(".pt.tmp")
+    torch.save(payload, tmp)
     tmp.replace(path)
-    latest = ckpt_dir / "latest.pkl"
+    latest = ckpt_dir / "latest.pt"
     if latest.exists() or latest.is_symlink():
         latest.unlink()
     latest.symlink_to(path.name)
     return path
 
 
-def load_policy_from_checkpoint(ckpt_path: str | Path, use_ema: bool = True):
-    with Path(ckpt_path).open("rb") as f:
-        payload = pickle.load(f)
-    raw_cfg = payload["config"]
-    # Reconstruct Config via yaml round-trip
-    tmp_cfg_d = raw_cfg
-    from dynaflow_plus.config import (
-        DataConfig,
-        LossWeightsConfig,
-        ModelConfig,
-        ReturnSamplerConfig,
-        SimConfig,
-        TrainConfig,
-    )
-    sim = SimConfig(**tmp_cfg_d["sim"])
-    data_d = dict(tmp_cfg_d["data"])
-    data_d["critic_lookahead_offsets"] = tuple(data_d["critic_lookahead_offsets"])
-    data = DataConfig(**data_d)
-    model_d = dict(tmp_cfg_d["model"])
-    model_d["value_hidden_dims"] = tuple(model_d["value_hidden_dims"])
-    model = ModelConfig(**model_d)
-    train_d = dict(tmp_cfg_d["train"])
-    w = LossWeightsConfig(**train_d.pop("weights"))
-    s = ReturnSamplerConfig(**train_d.pop("sampler"))
-    train = TrainConfig(**train_d, weights=w, sampler=s)
-    cfg = Config(sim=sim, data=data, model=model, train=train)
+def load_checkpoint_for_eval(
+    ckpt_path: str | Path,
+    project_root: str | Path | None = None,
+    use_ema: bool = True,
+    device: str = "auto",
+) -> tuple[DynaFlowPolicy, G1WorldModel, G1RealEnv, Config, dict[str, np.ndarray], int]:
+    """Load policy, G1WorldModel, and G1RealEnv from a unified .pt checkpoint."""
+    dev = resolve_device(device)
+    payload = torch.load(Path(ckpt_path), map_location=dev, weights_only=False)
+    cfg = Config.from_dict(payload["config"])
 
-    policy, value_net = build_models(cfg, seed=0)
-    policy_graphdef, _ = nnx.split(policy, nnx.Param)
-    params_key = "ema_policy_params" if use_ema else "policy_params"
-    policy = nnx.merge(policy_graphdef, _tree_to_jax(payload[params_key]))
-    return policy, cfg, payload["norm_stats"], int(payload["step"])
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parents[3]
+    real_env = G1RealEnv(cfg.sim, project_root=root, device=dev)
+    world_model = G1WorldModel.from_real_env(real_env, hidden_dims=cfg.world_model.hidden_dims).to(dev)
+    world_model.load_state_dict(payload["world_model"])
+    world_model.eval()
+    world_model.requires_grad_(False)
+
+    policy, _ = build_policy_and_value(cfg, dev)
+    key = "ema_policy" if use_ema and "ema_policy" in payload else "policy"
+    policy.load_state_dict(payload[key])
+    policy.eval()
+    policy.requires_grad_(False)
+
+    return policy, world_model, real_env, cfg, payload["norm_stats"], int(payload["step"])
 
 
-class DynaFlowPlusTrainer:
-    def __init__(self, cfg: Config, project_root: str | Path, resume_from: str | Path | None = None) -> None:
+class DynaFlowPlusWMTrainer:
+    """Online DynaFlow+ trainer using real physics for data collection & SuperMimic WM for BPTT."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        project_root: str | Path,
+        resume_from: str | Path | None = None,
+    ) -> None:
         self.cfg = cfg
         self.root = Path(project_root)
+        self.device = resolve_device(cfg.train.device)
 
-        # Enable persistent JAX XLA cache so repeated launches compile in seconds
-        cache_dir = self.root / ".jax_cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        jax.config.update("jax_compilation_cache_dir", str(cache_dir))
+        random.seed(cfg.train.seed)
+        np.random.seed(cfg.train.seed)
+        torch.manual_seed(cfg.train.seed)
+        if self.device.type == "cuda":
+            torch.cuda.manual_seed_all(cfg.train.seed)
 
-        self.env = G1MJXEnv(cfg.sim, project_root=self.root)
+        self.real_env = G1RealEnv(cfg.sim, project_root=self.root, device=self.device)
         train_cache = Path(cfg.data.train_cache)
         if not train_cache.is_absolute():
             train_cache = self.root / train_cache
-        self.motion_lib = MotionLibJAX(train_cache, load_to_device=True)
+        self.motion_lib = MotionLibTorch(train_cache, load_to_device=True, device=self.device)
 
-        self.window_mgr = WindowContinuationManager(cfg, self.motion_lib, seed=cfg.train.seed)
+        self.world_model = G1WorldModel.from_real_env(
+            self.real_env, hidden_dims=cfg.world_model.hidden_dims
+        ).to(self.device)
 
-        policy, value_net = build_models(cfg, seed=cfg.train.seed)
-        self.policy_graphdef, self.policy_params = nnx.split(policy, nnx.Param)
-        self.value_graphdef, self.value_params = nnx.split(value_net, nnx.Param)
-        self.ema_policy_params = jax.tree_util.tree_map(lambda x: x.copy(), self.policy_params)
-        self.target_value_params = jax.tree_util.tree_map(lambda x: x.copy(), self.value_params)
-
-        # Optimizers (cosine decay with warmup + global norm clip + elementwise clip)
-        p_sched = optax.warmup_cosine_decay_schedule(
-            init_value=cfg.train.policy_lr * 0.1,
-            peak_value=cfg.train.policy_lr,
-            warmup_steps=min(cfg.train.warmup_iters, max(cfg.train.total_iters // 10, 1)),
-            decay_steps=max(cfg.train.total_iters, 10),
-            end_value=cfg.train.policy_lr * 0.05,
-        )
-        v_sched = optax.warmup_cosine_decay_schedule(
-            init_value=cfg.train.value_lr * 0.1,
-            peak_value=cfg.train.value_lr,
-            warmup_steps=min(cfg.train.warmup_iters, max(cfg.train.total_iters // 10, 1)),
-            decay_steps=max(cfg.train.total_iters, 10),
-            end_value=cfg.train.value_lr * 0.1,
+        self.replay_buffer = ReplayBuffer(
+            buffer_size=cfg.replay.buffer_size,
+            num_envs=cfg.train.collect_num_envs,
+            state_dim=self.world_model.representation.full_state_dim,
+            action_dim=cfg.model.act_dim,
+            device=self.device,
         )
 
-        self.policy_tx = optax.chain(
-            optax.clip_by_global_norm(cfg.train.grad_clip_norm),
-            optax.adamw(learning_rate=p_sched, b1=0.9, b2=cfg.train.beta2, weight_decay=cfg.train.weight_decay),
+        self.wm_learner = WorldModelLearner(
+            dynamics=self.world_model.dynamics,
+            representation=self.world_model.representation,
+            cfg=cfg.world_model,
+            device=self.device,
+            use_bf16=cfg.train.use_bf16,
         )
-        self.value_tx = optax.chain(
-            optax.clip_by_global_norm(1.0),
-            optax.adamw(learning_rate=v_sched, b1=0.9, b2=0.99, weight_decay=1e-4),
+
+        self.collector = RealSimCollector(
+            cfg=cfg,
+            real_env=self.real_env,
+            motion_lib=self.motion_lib,
+            replay_buffer=self.replay_buffer,
+            seed=cfg.train.seed,
         )
-        self.policy_opt_state = self.policy_tx.init(self.policy_params)
-        self.value_opt_state = self.value_tx.init(self.value_params)
+
+        self.policy, self.value_net = build_policy_and_value(cfg, self.device)
+        self.ema_policy = copy.deepcopy(self.policy).eval()
+        self.ema_policy.requires_grad_(False)
+        self.target_value_net = copy.deepcopy(self.value_net).eval()
+        self.target_value_net.requires_grad_(False)
+
+        self.policy_opt = torch.optim.AdamW(
+            self.policy.parameters(),
+            lr=cfg.train.policy_lr,
+            betas=(0.9, cfg.train.beta2),
+            weight_decay=cfg.train.weight_decay,
+            fused=(self.device.type == "cuda"),
+        )
+        self.value_opt = torch.optim.AdamW(
+            self.value_net.parameters(),
+            lr=cfg.train.value_lr,
+            betas=(0.9, 0.99),
+            weight_decay=1e-4,
+            fused=(self.device.type == "cuda"),
+        )
+        self.policy_sched = _make_cosine_warmup_scheduler(
+            self.policy_opt, cfg.train.policy_lr, cfg.train.warmup_iters, cfg.train.total_iters, 0.05
+        )
+        self.value_sched = _make_cosine_warmup_scheduler(
+            self.value_opt, cfg.train.value_lr, cfg.train.warmup_iters, cfg.train.total_iters, 0.1
+        )
         self.start_iter = 0
 
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -237,226 +272,199 @@ class DynaFlowPlusTrainer:
         self.logger = SimpleTBLogger(self.run_dir)
 
         if resume_from is not None:
-            with Path(resume_from).open("rb") as f:
-                ckpt = pickle.load(f)
-            self.policy_params = _tree_to_jax(ckpt["policy_params"])
-            self.ema_policy_params = _tree_to_jax(ckpt["ema_policy_params"])
-            self.value_params = _tree_to_jax(ckpt["value_params"])
-            self.target_value_params = _tree_to_jax(ckpt["target_value_params"])
-            self.policy_opt_state = _tree_to_jax(ckpt["policy_opt_state"])
-            self.value_opt_state = _tree_to_jax(ckpt["value_opt_state"])
-            self.window_mgr.sampler.load_state_dict(ckpt["sampler_state"])
+            ckpt = torch.load(Path(resume_from), map_location=self.device, weights_only=False)
+            self.policy.load_state_dict(ckpt["policy"])
+            self.ema_policy.load_state_dict(ckpt["ema_policy"])
+            self.value_net.load_state_dict(ckpt["value_net"])
+            self.target_value_net.load_state_dict(ckpt["target_value_net"])
+            self.world_model.load_state_dict(ckpt["world_model"])
+            self.policy_opt.load_state_dict(ckpt["policy_opt"])
+            self.value_opt.load_state_dict(ckpt["value_opt"])
+            self.policy_sched.load_state_dict(ckpt["policy_sched"])
+            self.value_sched.load_state_dict(ckpt["value_sched"])
+            for opt, st in zip(self.wm_learner.optimizers, ckpt["wm_optimizers"], strict=True):
+                opt.load_state_dict(st)
+            self.collector.sampler.load_state_dict(ckpt["sampler_state"])
             self.start_iter = int(ckpt["step"])
             print(f"[Trainer] Resumed from {resume_from} at step {self.start_iter}")
 
-        self._compile_train_step()
+        if cfg.train.use_torch_compile and self.device.type == "cuda":
+            self.world_model.dynamics.mlp = torch.compile(self.world_model.dynamics.mlp)
 
-    def _compile_train_step(self) -> None:
+    def _fit_critic(self, out: dict[str, torch.Tensor]) -> float:
         cfg = self.cfg
-        env = self.env
-        ml = self.motion_lib
-        p_graph = self.policy_graphdef
-        v_graph = self.value_graphdef
-        p_tx = self.policy_tx
-        v_tx = self.value_tx
-        n_v_epochs = cfg.train.critic_updates_per_step
-        n_v_mb = cfg.train.critic_minibatches
+        obs_flat = out["obs_critic"].reshape(-1, out["obs_critic"].shape[-1])
+        ref_flat = out["ref_critic"].reshape(-1, out["ref_critic"].shape[-1])
+        targ_flat = out["G_lambda"].reshape(-1)
+        valid_flat = out["env_valid"].unsqueeze(1).expand_as(out["G_lambda"]).reshape(-1).float()
+
+        M = targ_flat.shape[0]
+        n_mb = max(1, cfg.train.critic_minibatches)
+        mb_size = max(1, M // n_mb)
+        use_M = mb_size * n_mb
+
+        self.value_net.train()
+        losses: list[float] = []
+        for _ in range(cfg.train.critic_updates_per_step):
+            perm = torch.randperm(M, device=self.device)[:use_M].reshape(n_mb, mb_size)
+            for b in range(n_mb):
+                idxs = perm[b]
+                pred = self.value_net(obs_flat[idxs], ref_flat[idxs])
+                w = valid_flat[idxs]
+                err = F.huber_loss(pred, targ_flat[idxs], reduction="none", delta=10.0)
+                loss = torch.sum(err * w) / torch.clamp(torch.sum(w), min=1.0)
+
+                self.value_opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.value_net.parameters(), max_norm=1.0)
+                self.value_opt.step()
+                losses.append(float(loss.item()))
+
         tau = cfg.model.target_critic_tau
-        use_value = cfg.train.use_value_bootstrap
+        with torch.no_grad():
+            for tp, p in zip(self.target_value_net.parameters(), self.value_net.parameters(), strict=True):
+                tp.mul_(1.0 - tau).add_(p, alpha=tau)
+        return float(sum(losses) / max(len(losses), 1))
 
-        @jax.jit
-        def train_step(
-            p_params,
-            v_params,
-            tv_params,
-            p_opt_state,
-            v_opt_state,
-            init_qpos,
-            init_qvel,
-            init_prev_action,
-            start_frames,
-            clip_ids,
-            rng,
-        ):
-            rng, k_roll, k_v = jax.random.split(rng, 3)
+    def _update_policy_and_critic(self) -> dict[str, float]:
+        cfg = self.cfg
+        self.policy.train()
+        self.world_model.eval()
+        self.world_model.requires_grad_(False)
 
-            def actor_loss_fn(p_par):
-                policy = nnx.merge(p_graph, p_par)
-                target_val = nnx.merge(v_graph, jax.lax.stop_gradient(tv_params))
-                out = rollout_multi_chunk(
-                    policy=policy,
-                    value_fn=target_val,
-                    env=env,
-                    motion_lib=ml,
-                    cfg=cfg,
-                    init_qpos=init_qpos,
-                    init_qvel=init_qvel,
-                    init_prev_action=init_prev_action,
-                    start_frames=start_frames,
-                    clip_ids=clip_ids,
-                    rng=k_roll,
+        starts = self.replay_buffer.sample_starts(cfg.train.policy_batch_size)
+        init_qpos, init_qvel = self.world_model.representation.unpack_full_state(starts["state"])
+        init_pa = starts["prev_action"]
+        start_frames = starts["frame"]
+        clip_ids = starts["clip_id"]
+
+        out = rollout_multi_chunk(
+            policy=self.policy,
+            value_fn=self.target_value_net,
+            world_model=self.world_model,
+            motion_lib=self.motion_lib,
+            cfg=cfg,
+            init_qpos=init_qpos,
+            init_qvel=init_qvel,
+            init_prev_action=init_pa,
+            start_frames=start_frames,
+            clip_ids=clip_ids,
+        )
+
+        self.policy_opt.zero_grad(set_to_none=True)
+        out["policy_loss"].backward()
+
+        for p in self.policy.parameters():
+            if p.grad is not None:
+                p.grad.data = torch.where(
+                    torch.isfinite(p.grad.data), p.grad.data, torch.zeros_like(p.grad.data)
                 )
-                return out["policy_loss"], out
+        grad_norm = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_norm=cfg.train.grad_clip_norm)
+        if cfg.train.grad_clip_value > 0.0:
+            torch.nn.utils.clip_grad_value_(self.policy.parameters(), clip_value=cfg.train.grad_clip_value)
+        self.policy_opt.step()
 
-            (p_loss, out), p_grads = jax.value_and_grad(actor_loss_fn, has_aux=True)(p_params)
+        v_loss = 0.0
+        if cfg.train.use_value_bootstrap:
+            v_loss = self._fit_critic(out)
 
-            # Sanitize any non-finite grads
-            p_grads = jax.tree_util.tree_map(
-                lambda g: jnp.where(jnp.isfinite(g), g, jnp.zeros_like(g)), p_grads
-            )
-            p_grad_norm = optax.global_norm(p_grads)
-            p_updates, new_p_opt = p_tx.update(p_grads, p_opt_state, p_params)
-            new_p_params = optax.apply_updates(p_params, p_updates)
+        return {
+            "policy_loss": float(out["policy_loss"].item()),
+            "value_loss": float(v_loss),
+            "grad_norm": float(grad_norm.item()),
+            "cost_total": float(out["cost_total"].item()),
+            "cost_body_local": float(out["cost_body_local"].item()),
+            "cost_body_global": float(out["cost_body_global"].item()),
+            "cost_torque": float(out["cost_torque"].item()),
+            "cost_foot_slip": float(out["cost_foot_slip"].item()),
+            "cost_smooth": float(out["cost_smooth"].item()),
+            "mpjpe_mm": float(out["mpjpe_mm"].item()),
+            "g_mpjpe_mm": float(out["g_mpjpe_mm"].item()),
+            "valid_frac": float(out["env_valid"].float().mean().item()),
+        }
 
-            # Critic update on detached (obs_critic, ref_critic, G_lambda)
-            def fit_critic(v_par, v_opt, tv_par, key):
-                obs_flat = out["obs_critic"].reshape(-1, out["obs_critic"].shape[-1])
-                ref_flat = out["ref_critic"].reshape(-1, out["ref_critic"].shape[-1])
-                targ_flat = out["G_lambda"].reshape(-1)
-                valid_flat = jnp.broadcast_to(
-                    out["env_valid"][:, None], out["G_lambda"].shape
-                ).reshape(-1)
-                M = targ_flat.shape[0]
-                mb_size = M // n_v_mb
-                use_M = mb_size * n_v_mb
-
-                def epoch_body(carry, e_key):
-                    vp, vo = carry
-                    perm = jax.random.permutation(e_key, M)[:use_M].reshape(n_v_mb, mb_size)
-
-                    def mb_body(c, idxs):
-                        vp_i, vo_i = c
-
-                        def v_loss_fn(params):
-                            vnet = nnx.merge(v_graph, params)
-                            pred = vnet(obs_flat[idxs], ref_flat[idxs])
-                            w = valid_flat[idxs].astype(jnp.float32)
-                            err = optax.huber_loss(pred, targ_flat[idxs], delta=10.0)
-                            return jnp.sum(err * w) / jnp.maximum(jnp.sum(w), 1.0)
-
-                        vl, vg = jax.value_and_grad(v_loss_fn)(vp_i)
-                        vg = jax.tree_util.tree_map(
-                            lambda g: jnp.where(jnp.isfinite(g), g, jnp.zeros_like(g)), vg
-                        )
-                        vu, vo_n = v_tx.update(vg, vo_i, vp_i)
-                        vp_n = optax.apply_updates(vp_i, vu)
-                        return (vp_n, vo_n), vl
-
-                    (vp, vo), losses = jax.lax.scan(mb_body, (vp, vo), perm)
-                    return (vp, vo), jnp.mean(losses)
-
-                e_keys = jax.random.split(key, n_v_epochs)
-                (new_vp, new_vo), epoch_losses = jax.lax.scan(epoch_body, (v_par, v_opt), e_keys)
-                new_tvp = jax.tree_util.tree_map(
-                    lambda t, o: (1.0 - tau) * t + tau * o, tv_par, new_vp
-                )
-                return new_vp, new_vo, new_tvp, jnp.mean(epoch_losses)
-
-            if use_value:
-                new_v_params, new_v_opt, new_tv_params, v_loss = fit_critic(
-                    v_params, v_opt_state, tv_params, k_v
-                )
+    def _update_ema(self, it: int) -> None:
+        with torch.no_grad():
+            if it < self.cfg.train.ema_start_iter:
+                for ep, p in zip(self.ema_policy.parameters(), self.policy.parameters(), strict=True):
+                    ep.copy_(p)
             else:
-                new_v_params, new_v_opt, new_tv_params, v_loss = (
-                    v_params, v_opt_state, tv_params, jnp.array(0.0, dtype=jnp.float32)
-                )
+                d = self.cfg.model.ema_decay
+                for ep, p in zip(self.ema_policy.parameters(), self.policy.parameters(), strict=True):
+                    ep.mul_(d).add_(p, alpha=1.0 - d)
 
-            metrics = {
-                "policy_loss": p_loss,
-                "value_loss": v_loss,
-                "grad_norm": p_grad_norm,
-                "cost_total": out["cost_total"],
-                "cost_body_local": out["cost_body_local"],
-                "cost_body_global": out["cost_body_global"],
-                "cost_torque": out["cost_torque"],
-                "cost_foot_slip": out["cost_foot_slip"],
-                "cost_smooth": out["cost_smooth"],
-                "mpjpe_mm": out["mpjpe_mm"],
-                "g_mpjpe_mm": out["g_mpjpe_mm"],
-                "valid_frac": jnp.mean(out["env_valid"].astype(jnp.float32)),
-            }
-            carry_out = (
-                out["next_qpos"],
-                out["next_qvel"],
-                out["next_prev_action"],
-                out["term_adv"],
-                out["rew_adv"],
-                out["env_valid"],
-            )
-            return new_p_params, new_v_params, new_tv_params, new_p_opt, new_v_opt, metrics, carry_out, rng
+    def _warmup(self) -> None:
+        cfg = self.cfg
+        warmup_steps = max(int(cfg.train.warmup_collect_steps), int(cfg.world_model.horizon) + 1)
+        states, actions, sim_stats = self.collector.collect_steps(self.ema_policy, warmup_steps)
+        self.wm_learner.update_normalization(states, actions)
 
-        self._train_step = train_step
+        wm_metrics: dict[str, float] = {}
+        if cfg.train.wm_warmup_updates > 0:
+            wm_metrics = self.wm_learner.update(self.replay_buffer, num_batches=cfg.train.wm_warmup_updates)
+        print(
+            f"[Warmup] collected={warmup_steps}x{self.collector.B} | "
+            f"wm_warmup_batches={cfg.train.wm_warmup_updates} | "
+            f"wm_loss={wm_metrics.get('wm/loss_state', 0.0):.4f} | "
+            f"sim_mpjpe={sim_stats['sim/mpjpe_mm']:.1f}mm",
+            flush=True,
+        )
 
     def train(self) -> Path:
         cfg = self.cfg
-        rng = jax.random.PRNGKey(cfg.train.seed)
         print(
-            f"[Trainer] Starting {cfg.train.experiment_name} | run_dir={self.run_dir} | "
-            f"envs={cfg.train.num_envs}, n_chunks={cfg.train.n_chunks}, H={cfg.model.chunk_horizon}, "
-            f"clips={self.motion_lib.num_clips}, frames={self.motion_lib.num_frames}, bins={self.motion_lib.num_bins}"
+            f"[Trainer] Starting {cfg.train.experiment_name} | device={self.device} | "
+            f"sim_backend={self.real_env.backend} | run_dir={self.run_dir} | "
+            f"collect_envs={cfg.train.collect_num_envs}, policy_bs={cfg.train.policy_batch_size}, "
+            f"n_chunks={cfg.train.n_chunks}, H={cfg.model.chunk_horizon}, "
+            f"wm_H={cfg.world_model.horizon}, clips={self.motion_lib.num_clips}",
+            flush=True,
         )
+
+        if self.replay_buffer.num_transitions < cfg.world_model.horizon:
+            self._warmup()
 
         t_start = time.time()
         t_last = t_start
         for it in range(self.start_iter + 1, cfg.train.total_iters + 1):
-            wm = self.window_mgr
-            (
-                self.policy_params,
-                self.value_params,
-                self.target_value_params,
-                self.policy_opt_state,
-                self.value_opt_state,
-                metrics,
-                carry_out,
-                rng,
-            ) = self._train_step(
-                self.policy_params,
-                self.value_params,
-                self.target_value_params,
-                self.policy_opt_state,
-                self.value_opt_state,
-                jnp.asarray(wm.qpos),
-                jnp.asarray(wm.qvel),
-                jnp.asarray(wm.prev_action),
-                jnp.asarray(wm.frames),
-                jnp.asarray(wm.clip_ids),
-                rng,
+            states_c, actions_c, sim_stats = self.collector.collect_steps(
+                self.ema_policy, cfg.train.collect_steps_per_iter
             )
+            self.wm_learner.update_normalization(states_c, actions_c)
 
-            # EMA policy update
-            if it < cfg.train.ema_start_iter:
-                self.ema_policy_params = self.policy_params
-            else:
-                d = cfg.model.ema_decay
-                self.ema_policy_params = jax.tree_util.tree_map(
-                    lambda e, o: d * e + (1.0 - d) * o, self.ema_policy_params, self.policy_params
-                )
+            wm_metrics: dict[str, float] = {}
+            for _ in range(cfg.train.wm_updates_per_iter):
+                wm_metrics = self.wm_learner.update(self.replay_buffer)
 
-            # Advance closed-loop window continuation buffer
-            next_q, next_dq, next_pa, term_adv, rew_adv, env_valid = jax.device_get(carry_out)
-            win_stats = wm.step_and_update(next_q, next_dq, next_pa, term_adv, rew_adv, env_valid)
+            pol_metrics: dict[str, float] = {}
+            for _ in range(cfg.train.policy_updates_per_iter):
+                pol_metrics = self._update_policy_and_critic()
+
+            self.policy_sched.step()
+            self.value_sched.step()
+            self._update_ema(it)
 
             if it == self.start_iter + 1 or it % cfg.train.log_interval == 0:
-                m_host = {k: float(v) for k, v in jax.device_get(metrics).items()}
                 now = time.time()
                 dt_log = now - t_last
                 t_last = now
                 steps_done = cfg.train.log_interval if it > self.start_iter + 1 else 1
                 ms_per_iter = 1000.0 * dt_log / steps_done
-                log_payload = {
-                    **{f"train/{k}": v for k, v in m_host.items()},
-                    "window/term_rate": win_stats["term_rate"],
-                    "window/reset_rate": win_stats["reset_rate"],
-                    "window/sampler_entropy": win_stats["sampler_entropy"],
+                payload = {
+                    **{f"train/{k}": v for k, v in pol_metrics.items()},
+                    **wm_metrics,
+                    **sim_stats,
                     "perf/ms_per_iter": ms_per_iter,
                 }
-                self.logger.log_dict(log_payload, it)
+                self.logger.log_dict(payload, it)
                 print(
                     f"[Iter {it:6d}/{cfg.train.total_iters}] "
-                    f"loss={m_host['policy_loss']:.3f} v_loss={m_host['value_loss']:.3f} "
-                    f"cost={m_host['cost_total']:.3f} mpjpe={m_host['mpjpe_mm']:.1f}mm "
-                    f"g_mpjpe={m_host['g_mpjpe_mm']:.1f}mm gnorm={m_host['grad_norm']:.2f} "
-                    f"term={win_stats['term_rate']:.3f} ({ms_per_iter:.1f}ms/it)",
+                    f"loss={pol_metrics['policy_loss']:.3f} v_loss={pol_metrics['value_loss']:.3f} "
+                    f"wm_loss={wm_metrics.get('wm/loss_state', 0.0):.4f} "
+                    f"imag_mpjpe={pol_metrics['mpjpe_mm']:.1f}mm "
+                    f"sim_mpjpe={sim_stats['sim/mpjpe_mm']:.1f}mm "
+                    f"gnorm={pol_metrics['grad_norm']:.2f} "
+                    f"term={sim_stats['sim/term_rate']:.3f} ({ms_per_iter:.1f}ms/it)",
                     flush=True,
                 )
 
@@ -465,13 +473,17 @@ class DynaFlowPlusTrainer:
                     self.run_dir / "ckpts",
                     it,
                     cfg,
-                    self.policy_params,
-                    self.ema_policy_params,
-                    self.value_params,
-                    self.target_value_params,
-                    self.policy_opt_state,
-                    self.value_opt_state,
-                    wm.sampler.state_dict(),
+                    self.policy,
+                    self.ema_policy,
+                    self.value_net,
+                    self.target_value_net,
+                    self.world_model,
+                    self.policy_opt,
+                    self.value_opt,
+                    self.policy_sched,
+                    self.value_sched,
+                    self.wm_learner.optimizers,
+                    self.collector.sampler.state_dict(),
                     self.motion_lib,
                 )
                 print(f"[Trainer] Saved checkpoint: {ckpt_path}", flush=True)
@@ -479,4 +491,7 @@ class DynaFlowPlusTrainer:
         self.logger.close()
         total_min = (time.time() - t_start) / 60.0
         print(f"[Trainer] Finished {cfg.train.total_iters} iters in {total_min:.2f} min.")
-        return self.run_dir / "ckpts" / "latest.pkl"
+        return self.run_dir / "ckpts" / "latest.pt"
+
+
+DynaFlowPlusTrainer = DynaFlowPlusWMTrainer

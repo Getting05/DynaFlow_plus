@@ -5,21 +5,23 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dynaflow-plus"
 version = "0.1.0"
-description = "DynaFlow+: Unifying Humanoid Motion Tracking and Generation via Dynamics-Embedded Flow Matching"
+description = "DynaFlow+: Unifying Humanoid Motion Tracking and Generation via SuperMimic-style Differentiable World Model"
 requires-python = ">=3.12"
 dependencies = [
-    "jax[cuda12]",
-    "flax",
-    "optax",
-    "orbax-checkpoint",
-    "mujoco",
-    "mujoco-mjx",
+    "torch>=2.5",
+    "mujoco>=3.2",
     "scipy",
     "pyyaml",
     "tensorboard",
     "opencv-python-headless",
     "tqdm",
     "pytest",
+]
+
+[project.optional-dependencies]
+warp = [
+    "warp-lang",
+    "mujoco-warp",
 ]
 
 [tool.setuptools.packages.find]

@@ -7,9 +7,9 @@ from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
 
-import jax.numpy as jnp
 import mujoco
 import numpy as np
+import torch
 from tqdm import tqdm
 
 from dynaflow_plus.data.converters import load_bones_seed_g1_csv
@@ -88,7 +88,6 @@ def main() -> None:
     scene_xml = str(root / "assets/g1/scene.xml")
 
     files = sorted(Path(args.input_dir).rglob("*.csv"))
-    # Exclude any LAFAN1 clips if present by filename
     files = [f for f in files if "lafan" not in f.name.lower()]
     if args.max_clips is not None and len(files) > args.max_clips:
         rng = np.random.default_rng(args.seed)
@@ -147,34 +146,35 @@ def main() -> None:
             bin_clips_l.append(c_idx)
             frame_to_bin[bs : be + 1] = b_id
 
-    # Compute normalization stats on 30,000 random frames
     rng = np.random.default_rng(0)
     sample_n = min(30000, num_frames)
     sample_idx = rng.choice(num_frames, size=sample_n, replace=False)
     sample_ends = clip_end[frame_to_clip[sample_idx]]
     offsets_h = np.arange(1, 6, dtype=np.int32)[None, :]
     seg_idx = np.minimum(sample_idx[:, None] + offsets_h, sample_ends[:, None])
-    seg_enc = np.asarray(
-        encode_segment(
-            jnp.asarray(qpos_all[seg_idx]),
-            jnp.asarray(qvel_all[seg_idx]),
-            jnp.asarray(qpos_all[sample_idx]),
-        )
-    )
+    with torch.no_grad():
+        seg_enc = encode_segment(
+            torch.from_numpy(qpos_all[seg_idx]),
+            torch.from_numpy(qvel_all[seg_idx]),
+            torch.from_numpy(qpos_all[sample_idx]),
+        ).numpy()
     flow_flat = seg_enc.reshape(-1, seg_enc.shape[-1])
     flow_mean = flow_flat.mean(axis=0).astype(np.float32)
     flow_std = np.maximum(flow_flat.std(axis=0), 0.05).astype(np.float32)
 
     kp_idx = np.minimum(sample_idx + 7, sample_ends)
-    ones_mask = jnp.ones((sample_n, kp_pos_all.shape[1]), dtype=jnp.float32)
-    c_raw = np.asarray(
-        build_keypoint_condition(
-            jnp.asarray(kp_pos_all[kp_idx]),
-            jnp.asarray(kp_vel_all[kp_idx]),
-            jnp.asarray(qpos_all[sample_idx]),
-            ones_mask,
+    ones_mask = torch.ones((sample_n, kp_pos_all.shape[1]), dtype=torch.float32)
+    with torch.no_grad():
+        c_raw = (
+            build_keypoint_condition(
+                torch.from_numpy(kp_pos_all[kp_idx]),
+                torch.from_numpy(kp_vel_all[kp_idx]),
+                torch.from_numpy(qpos_all[sample_idx]),
+                ones_mask,
+            )
+            .numpy()
+            .reshape(sample_n, kp_pos_all.shape[1], 7)[..., :6]
         )
-    ).reshape(sample_n, kp_pos_all.shape[1], 7)[..., :6]
     kp_mean = c_raw.mean(axis=0).astype(np.float32)
     kp_std = np.maximum(c_raw.std(axis=0), 0.05).astype(np.float32)
 
