@@ -16,6 +16,7 @@ def main() -> None:
     parser.add_argument("--total-iters", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
     parser.add_argument("--solver-iterations", type=int, default=None)
+    parser.add_argument("--policy-batch-size", type=int, default=None)
     parser.add_argument("--train-cache", type=str, default=None)
     parser.add_argument("--eval-cache", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default=None)
@@ -32,6 +33,8 @@ def main() -> None:
         cfg.train.policy_batch_size = args.num_envs
     if args.solver_iterations is not None:
         cfg.sim.solver_iterations = args.solver_iterations
+    if args.policy_batch_size is not None:
+        cfg.train.policy_batch_size = args.policy_batch_size
     if args.train_cache is not None:
         cfg.data.train_cache = args.train_cache
     if args.eval_cache is not None:
