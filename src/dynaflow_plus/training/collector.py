@@ -144,7 +144,7 @@ class RealSimCollector:
         term_sum = 0.0
         reset_sum = 0.0
         rew_sum = 0.0
-        mpjpe_sum = 0.0
+        mpjpe_sum = torch.zeros((), dtype=torch.float32, device=self.device)
 
         env_idx_t = torch.arange(self.B, dtype=torch.long, device=self.device)
         noise_std = float(self.cfg.train.collect_explore_noise)
@@ -222,14 +222,14 @@ class RealSimCollector:
             term_sum += float(term_np.mean())
             reset_sum += float(reset_mask.mean())
             rew_sum += float(rew_np.mean())
-            mpjpe_sum += float(step_mpjpe_mm.item())
+            mpjpe_sum += step_mpjpe_mm
 
         n = max(int(num_steps), 1)
         stats = {
             "sim/term_rate": term_sum / n,
             "sim/reset_rate": reset_sum / n,
             "sim/track_rew": rew_sum / n,
-            "sim/mpjpe_mm": mpjpe_sum / n,
+            "sim/mpjpe_mm": float(mpjpe_sum.item()) / n,
             "sim/sampler_entropy": self.sampler.entropy(),
         }
         return torch.cat(states_q, dim=0), torch.cat(actions_q, dim=0), stats

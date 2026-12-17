@@ -56,9 +56,15 @@ class ReplayBuffer:
         self._step = (self._step + 1) % self.buffer_size
         self.num_transitions = min(self.buffer_size, self.num_transitions + 1)
 
-    def sample_sequences(self, sequence_length: int, batch_size: int) -> dict[str, torch.Tensor]:
-        """Sample (B, L) done-free trajectory windows (no terminated|truncated in [0..L-2])."""
-        L, B, E, T = int(sequence_length), int(batch_size), self.num_envs, self.buffer_size
+    def sample_sequences(
+        self, sequence_length: int, batch_size: int, num_batches: int = 1
+    ) -> dict[str, torch.Tensor]:
+        """Sample done-free trajectory windows (no terminated|truncated in [0..L-2]).
+
+        When num_batches == 1, returns tensors of shape (batch_size, L, ...).
+        When num_batches > 1, computes validity once and returns (num_batches, batch_size, L, ...).
+        """
+        L, B, K, E, T = int(sequence_length), int(batch_size), int(num_batches), self.num_envs, self.buffer_size
         dev, n = self.device, self.num_transitions
         if L > T:
             raise ValueError(f"sequence_length {L} exceeds buffer_size {T}")
@@ -80,19 +86,23 @@ class ReplayBuffer:
         if not (total > 0).any():
             raise RuntimeError(f"No valid done-free sequences of length L={L} in buffer (n={n})")
 
-        env_idx = torch.multinomial((total > 0).float(), B, replacement=True)
-        u = (torch.rand(B, device=dev) * total[env_idx].float()).long()
+        total_samples = B * K
+        env_idx = torch.multinomial((total > 0).float(), total_samples, replacement=True)
+        u = (torch.rand(total_samples, device=dev) * total[env_idx].float()).long()
         age_start = torch.searchsorted(csum[env_idx], u.unsqueeze(-1), right=True).squeeze(-1)
         slot = (base + age_start.unsqueeze(-1) + torch.arange(L, device=dev)) % T
         e_col = env_idx.unsqueeze(-1)
 
-        return {
+        out = {
             "state": self.state[e_col, slot],
             "action": self.action[e_col, slot],
             "prev_action": self.prev_action[e_col, slot],
             "frame": self.frame[e_col, slot],
             "clip_id": self.clip_id[e_col, slot],
         }
+        if K > 1:
+            out = {k: v.reshape(K, B, L, *v.shape[2:]) for k, v in out.items()}
+        return out
 
     def sample_starts(self, batch_size: int) -> dict[str, torch.Tensor]:
         """Sample B single start states uniformly from valid filled replay slots."""

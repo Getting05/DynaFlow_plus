@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 import torch
 
 from dynaflow_plus.config import Config
@@ -56,7 +58,7 @@ def compute_truncated_lambda_return(
         values = torch.zeros_like(values)
 
     G_next = values[:, N]
-    G_list = [None] * N
+    G_list: list[torch.Tensor | None] = [None] * N
     for k in reversed(range(N)):
         v_next = values[:, k + 1]
         G_next = costs[:, k] + gamma * ((1.0 - lam) * v_next + lam * G_next)
@@ -95,8 +97,10 @@ def rollout_multi_chunk(
     init_prev_action: torch.Tensor,
     start_frames: torch.Tensor,
     clip_ids: torch.Tensor,
+    dynamics_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
+    fk_fn: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Differentiable n-chunk (n=4, H=5 -> N=20) imagination rollout through G1WorldModel."""
+    """Differentiable n-chunk (n=4, H=5 -> N=20) imagination rollout with single batched FK."""
     device = init_qpos.device
     B = init_qpos.shape[0]
     H = cfg.model.chunk_horizon
@@ -141,15 +145,10 @@ def rollout_multi_chunk(
             actions_j = policy(X_t, obs_j, cond_j, t).float()
         return actions_j, ref_qpos_j, ref_qvel_j, ref_body_j
 
-    traces_list: list[StepTrace] = []
-    prev_acts_list: list[torch.Tensor] = []
-    ref_q_list: list[torch.Tensor] = []
-    ref_dq_list: list[torch.Tensor] = []
-    ref_b_list: list[torch.Tensor] = []
+    qpos_l, qvel_l, torque_l, acts_l, prev_acts_l = [], [], [], [], []
+    ref_q_l, ref_dq_l, ref_b_l = [], [], []
 
     curr_q, curr_dq, curr_pa = init_qpos, init_qvel, init_prev_action
-    curr_foot_pos: torch.Tensor | None = None
-
     for c_idx in range(n_chunks):
         c_start = start_frames + c_idx * H
         if c_idx == 0:
@@ -168,36 +167,53 @@ def rollout_multi_chunk(
                 )
 
         prev_chunk_pa = torch.cat([curr_pa.unsqueeze(1), actions_j[:, :-1, :]], dim=1)
-        curr_q, curr_dq, tr_j = world_model.rollout_chunk(
+        curr_q, curr_dq, qp_j, qv_j, tq_j = world_model.rollout_chunk_kinematics_free(
             curr_q,
             curr_dq,
             actions_j,
             use_bf16=use_bf16,
             state_grad_hook=state_hook,
-            init_foot_pos=curr_foot_pos,
+            dynamics_fn=dynamics_fn,
         )
         curr_pa = actions_j[:, -1, :]
-        curr_foot_pos = tr_j.foot_pos[:, -1]
 
-        traces_list.append(tr_j)
-        prev_acts_list.append(prev_chunk_pa)
-        ref_q_list.append(ref_qj)
-        ref_dq_list.append(ref_dqj)
-        ref_b_list.append(ref_bj)
+        qpos_l.append(qp_j)
+        qvel_l.append(qv_j)
+        torque_l.append(tq_j)
+        acts_l.append(actions_j)
+        prev_acts_l.append(prev_chunk_pa)
+        ref_q_l.append(ref_qj)
+        ref_dq_l.append(ref_dqj)
+        ref_b_l.append(ref_bj)
+
+    pred_qpos = torch.cat(qpos_l, dim=1)
+    pred_qvel = torch.cat(qvel_l, dim=1)
+    pred_torque = torch.cat(torque_l, dim=1)
+    actions_seq = torch.cat(acts_l, dim=1)
+    prev_acts_seq = torch.cat(prev_acts_l, dim=1)
+    ref_qpos_seq = torch.cat(ref_q_l, dim=1)
+    ref_qvel_seq = torch.cat(ref_dq_l, dim=1)
+    ref_body_seq = torch.cat(ref_b_l, dim=1)
+
+    all_qpos = torch.cat([init_qpos.unsqueeze(1), pred_qpos], dim=1)
+    all_qvel = torch.cat([init_qvel.unsqueeze(1), pred_qvel], dim=1)
+    all_pa = torch.cat([init_prev_action.unsqueeze(1), actions_seq], dim=1)
+
+    # Single batched FK across the entire (B, N+1) horizon instead of N+1 sequential FK calls
+    fk_callable = world_model.fk.compute_body_and_foot if fk_fn is None else fk_fn
+    all_body, all_foot = fk_callable(all_qpos.reshape(-1, 36))
+    all_body = all_body.reshape(B, N + 1, -1, 3)
+    all_foot = all_foot.reshape(B, N + 1, -1, 3)
 
     stacked_trace = StepTrace(
-        qpos=torch.cat([tr.qpos for tr in traces_list], dim=1),
-        qvel=torch.cat([tr.qvel for tr in traces_list], dim=1),
-        body_pos=torch.cat([tr.body_pos for tr in traces_list], dim=1),
-        foot_pos=torch.cat([tr.foot_pos for tr in traces_list], dim=1),
-        foot_vel=torch.cat([tr.foot_vel for tr in traces_list], dim=1),
-        torque=torch.cat([tr.torque for tr in traces_list], dim=1),
-        action=torch.cat([tr.action for tr in traces_list], dim=1),
+        qpos=pred_qpos,
+        qvel=pred_qvel,
+        body_pos=all_body[:, 1:],
+        foot_pos=all_foot[:, 1:],
+        foot_vel=(all_foot[:, 1:] - all_foot[:, :-1]) / world_model.dt,
+        torque=pred_torque,
+        action=actions_seq,
     )
-    prev_acts_seq = torch.cat(prev_acts_list, dim=1)
-    ref_qpos_seq = torch.cat(ref_q_list, dim=1)
-    ref_qvel_seq = torch.cat(ref_dq_list, dim=1)
-    ref_body_seq = torch.cat(ref_b_list, dim=1)
 
     cost_bd = compute_step_cost(
         stacked_trace,
@@ -216,9 +232,6 @@ def rollout_multi_chunk(
     )
     fallen_cum = torch.cumsum(term_seq.to(torch.int32), dim=1) > 0
 
-    all_qpos = torch.cat([init_qpos.unsqueeze(1), stacked_trace.qpos], dim=1)
-    all_qvel = torch.cat([init_qvel.unsqueeze(1), stacked_trace.qvel], dim=1)
-    all_pa = torch.cat([init_prev_action.unsqueeze(1), stacked_trace.action], dim=1)
     obs_all = state_to_obs(all_qpos, all_qvel, all_pa, world_model.default_q)
 
     step_frames_all = start_frames.unsqueeze(1) + torch.arange(N + 1, dtype=torch.long, device=device).unsqueeze(0)
@@ -230,7 +243,7 @@ def rollout_multi_chunk(
         rq_w, rv_w, all_qpos.reshape(-1, 36)
     ).reshape(B, N + 1, -1)
 
-    critic_obs_all = obs_all[..., :68]  # state-only s_hat (no prev_action leak)
+    critic_obs_all = obs_all[..., :68]
     with torch.no_grad():
         values_all = value_fn(
             critic_obs_all.reshape(-1, critic_obs_all.shape[-1]),

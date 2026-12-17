@@ -41,6 +41,7 @@ class WorldModelLearner:
         cfg: WorldModelConfig,
         device: str | torch.device = "cpu",
         use_bf16: bool = True,
+        use_torch_compile: bool = False,
     ) -> None:
         self.dynamics = dynamics
         self.representation = representation
@@ -53,11 +54,19 @@ class WorldModelLearner:
             dynamics, lr=cfg.lr, use_muon=cfg.use_muon, device=self.device
         )
 
-        # Bryson's Rule: weight = 1 / nominal_error^2
         self.loss_group_weights = {
             name: 1.0 / (getattr(cfg, attr) ** 2)
             for name, attr in representation.LOSS_WEIGHT_CONFIG.items()
         }
+
+        if use_torch_compile and self.device.type == "cuda":
+            self._compiled_rollout = torch.compile(self._rollout)
+            self._compiled_compute_losses = torch.compile(self._compute_losses)
+            self._compiled_represent = torch.compile(self.representation.represent)
+        else:
+            self._compiled_rollout = self._rollout
+            self._compiled_compute_losses = self._compute_losses
+            self._compiled_represent = self.representation.represent
 
     @torch.no_grad()
     def update_normalization(self, states: torch.Tensor, actions: torch.Tensor) -> None:
@@ -114,7 +123,6 @@ class WorldModelLearner:
     def train_batch(self, full_states: torch.Tensor, actions: torch.Tensor) -> dict[str, torch.Tensor]:
         """Run one supervised WM gradient step on a (B, L, ...) trajectory batch."""
         self.dynamics.train()
-        # Keep EmpiricalNormalization in eval mode during gradient steps (updated only by flush)
         for n in self.dynamics.normalizers():
             n.eval()
         for p in self._all_params:
@@ -123,11 +131,11 @@ class WorldModelLearner:
         full_states = full_states.to(self.device, dtype=torch.float32)
         actions = actions.to(self.device, dtype=torch.float32)
 
-        all_rep = self.representation.represent(full_states)
+        all_rep = self._compiled_represent(full_states)
         all_aux = self.representation.extract_aux_state(full_states)
 
-        pred_rep, pred_aux = self._rollout(all_rep[:, 0], actions, all_aux[:, 0])
-        loss_state, group_mse = self._compute_losses(
+        pred_rep, pred_aux = self._compiled_rollout(all_rep[:, 0], actions, all_aux[:, 0])
+        loss_state, group_mse = self._compiled_compute_losses(
             pred_rep, pred_aux, all_rep[:, 1:], all_aux[:, 1:]
         )
 
@@ -143,13 +151,25 @@ class WorldModelLearner:
             metrics[f"rmse_{name}"] = torch.sqrt(torch.clamp(mse.detach(), min=0.0))
         return metrics
 
-    def update(self, replay_buffer: ReplayBuffer, num_batches: int | None = None) -> dict[str, float]:
-        """Sample `num_batches` trajectories from ReplayBuffer and update Dynamics."""
+    def update(
+        self,
+        replay_buffer: ReplayBuffer,
+        num_batches: int | None = None,
+        return_host_metrics: bool = True,
+    ) -> dict[str, float] | dict[str, torch.Tensor]:
+        """Sample `num_batches` trajectories in one shot and update Dynamics."""
         n_batches = self.cfg.num_batches if num_batches is None else int(num_batches)
+        td = replay_buffer.sample_sequences(self.cfg.horizon, self.cfg.batch_size, num_batches=n_batches)
+        states_all = td["state"] if n_batches > 1 else td["state"].unsqueeze(0)
+        actions_all = td["action"] if n_batches > 1 else td["action"].unsqueeze(0)
+
         acc: dict[str, torch.Tensor] = {}
-        for _ in range(n_batches):
-            td = replay_buffer.sample_sequences(self.cfg.horizon, self.cfg.batch_size)
-            stats = self.train_batch(td["state"], td["action"])
+        for b in range(n_batches):
+            stats = self.train_batch(states_all[b], actions_all[b])
             for k, v in stats.items():
                 acc[k] = acc[k] + v if k in acc else v
-        return {f"wm/{k}": float((v / n_batches).item()) for k, v in acc.items()}
+
+        out_t = {f"wm/{k}": v / n_batches for k, v in acc.items()}
+        if not return_host_metrics:
+            return out_t
+        return {k: float(v.item()) for k, v in out_t.items()}

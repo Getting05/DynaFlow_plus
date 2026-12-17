@@ -1,4 +1,4 @@
-"""Real MuJoCo physics environment (mujoco_warp GPU + CPU fallback) for Unitree G1 29-DoF."""
+"""Real MuJoCo physics environment (mujoco_warp GPU + Warp CUDA Graph + CPU fallback)."""
 
 from __future__ import annotations
 
@@ -70,7 +70,6 @@ class G1RealEnv:
             f"sim_dt ({self.sim_dt}) * n_substeps ({self.n_substeps}) != control_dt ({self.control_dt})"
         )
 
-        # Verify joint ordering
         xml_joints = tuple(
             mujoco.mj_id2name(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, i)
             for i in range(1, self.mj_model.njnt)
@@ -97,7 +96,6 @@ class G1RealEnv:
             self.default_q - self.joint_pos_lo,
         )
 
-        # Body & site IDs
         self.tracked_body_ids_np = np.asarray(
             [mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, n) for n in TRACKED_BODY_NAMES],
             dtype=np.int64,
@@ -128,7 +126,6 @@ class G1RealEnv:
             coverage_body_ids=self.coverage_body_ids_np,
         ).to(self.device)
 
-        # Resolve simulation backend
         if cfg.backend == "auto":
             self.backend = "mujoco_warp" if (self.device.type == "cuda" and _has_mujoco_warp()) else "cpu"
         else:
@@ -139,6 +136,10 @@ class G1RealEnv:
         self._batch_size: int = 0
         self._mjw_model = None
         self._mjw_data = None
+        self._wp_dev: str = ""
+        self._use_cuda_graph: bool = False
+        self._forward_graph = None
+        self._step_graph = None
         self._cpu_datas: list[mujoco.MjData] = []
         self._qpos_t: torch.Tensor | None = None
         self._qvel_t: torch.Tensor | None = None
@@ -160,10 +161,14 @@ class G1RealEnv:
         return torch.clamp(raw, -self.effort_limit, self.effort_limit)
 
     def init_batch(self, num_envs: int) -> None:
-        """Allocate persistent batched simulation buffers for `num_envs`."""
+        """Allocate persistent batched simulation buffers and capture Warp CUDA Graphs."""
         if self._batch_size == num_envs:
             return
         self._batch_size = int(num_envs)
+        self._forward_graph = None
+        self._step_graph = None
+        self._use_cuda_graph = False
+
         if self.backend == "mujoco_warp":
             import mujoco_warp as mjw
             import warp as wp
@@ -171,6 +176,7 @@ class G1RealEnv:
             wp.init()
             dev_idx = self.device.index if self.device.index is not None else 0
             wp_dev = f"cuda:{dev_idx}"
+            self._wp_dev = wp_dev
             with wp.ScopedDevice(wp_dev):
                 if self._mjw_model is None:
                     self._mjw_model = mjw.put_model(self.mj_model)
@@ -184,6 +190,24 @@ class G1RealEnv:
                 self._site_xpos_t = wp.to_torch(self._mjw_data.site_xpos)
                 self._act_force_t = wp.to_torch(self._mjw_data.actuator_force)
                 self._warmstart_t = wp.to_torch(self._mjw_data.qacc_warmstart)
+
+                # Warmup kernels eagerly once, then capture forward & n_substeps step CUDA graphs
+                mjw.forward(self._mjw_model, self._mjw_data)
+                mjw.step(self._mjw_model, self._mjw_data)
+                wp.synchronize_device(wp_dev)
+                try:
+                    with wp.ScopedCapture(device=wp_dev) as cap_fwd:
+                        mjw.forward(self._mjw_model, self._mjw_data)
+                    with wp.ScopedCapture(device=wp_dev) as cap_step:
+                        for _ in range(self.n_substeps):
+                            mjw.step(self._mjw_model, self._mjw_data)
+                    self._forward_graph = cap_fwd.graph
+                    self._step_graph = cap_step.graph
+                    self._use_cuda_graph = True
+                except Exception:
+                    self._forward_graph = None
+                    self._step_graph = None
+                    self._use_cuda_graph = False
         else:
             self._cpu_datas = [mujoco.MjData(self.mj_model) for _ in range(self._batch_size)]
 
@@ -218,16 +242,18 @@ class G1RealEnv:
                 self._qvel_t[idx] = qvel_d
                 self._warmstart_t[idx] = 0.0
                 self._ctrl_t[idx] = self.default_q.unsqueeze(0).expand(idx.numel(), -1)
-            with wp.ScopedDevice(str(self._qpos_t.device)):
-                mjw.forward(self._mjw_model, self._mjw_data)
+
+            if self._use_cuda_graph and self._forward_graph is not None:
+                wp.capture_launch(self._forward_graph)
+            else:
+                with wp.ScopedDevice(self._wp_dev):
+                    mjw.forward(self._mjw_model, self._mjw_data)
         else:
             q_np = qpos.detach().cpu().numpy()
             dq_np = qvel.detach().cpu().numpy()
             def_q_np = self.default_q.detach().cpu().numpy()
             if env_ids is None:
-                indices = range(self._batch_size)
-                for k, i in enumerate(indices):
-                    d = self._cpu_datas[i]
+                for k, d in enumerate(self._cpu_datas):
                     d.qpos[:] = q_np[k]
                     d.qvel[:] = dq_np[k]
                     d.qacc_warmstart[:] = 0.0
@@ -286,9 +312,12 @@ class G1RealEnv:
 
             prev_foot_pos = self._site_xpos_t[:, self.foot_site_ids].clone()
             self._ctrl_t.copy_(q_targ.to(device=self._ctrl_t.device, dtype=torch.float32))
-            with wp.ScopedDevice(str(self._qpos_t.device)):
-                for _ in range(self.n_substeps):
-                    mjw.step(self._mjw_model, self._mjw_data)
+            if self._use_cuda_graph and self._step_graph is not None:
+                wp.capture_launch(self._step_graph)
+            else:
+                with wp.ScopedDevice(self._wp_dev):
+                    for _ in range(self.n_substeps):
+                        mjw.step(self._mjw_model, self._mjw_data)
 
             foot_pos = self._site_xpos_t[:, self.foot_site_ids].clone()
             foot_vel = (foot_pos - prev_foot_pos) / self.control_dt
@@ -339,12 +368,7 @@ class G1RealEnv:
         init_qvel: torch.Tensor,
         action_chunk: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, StepTrace, torch.Tensor, torch.Tensor]:
-        """Reset to (init_qpos, init_qvel) and roll out H actions in real physics.
-
-        Returns:
-          final_qpos (B, 36), final_qvel (B, 35), stacked StepTrace (B, H, ...),
-          kp_pos_seq (B, H, 6, 3), cov_pos_seq (B, H, 12, 3).
-        """
+        """Reset to (init_qpos, init_qvel) and roll out H actions in real physics."""
         B, H, _ = action_chunk.shape
         self.init_batch(B)
         self.reset_batch(init_qpos, init_qvel)

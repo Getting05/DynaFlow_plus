@@ -195,25 +195,22 @@ class G1WorldModel(nn.Module):
         )
         return next_qpos, next_qvel, trace
 
-    def rollout_chunk(
+    def rollout_chunk_kinematics_free(
         self,
         init_qpos: torch.Tensor,
         init_qvel: torch.Tensor,
         action_chunk: torch.Tensor,
         use_bf16: bool = True,
         state_grad_hook: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        init_foot_pos: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, StepTrace]:
-        """Differentiable H-step rollout returning (final_qpos, final_qvel, StepTrace[B, H, ...])."""
+        dynamics_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Differentiable H-step dynamics+torque rollout WITHOUT FK inside the loop."""
         H = action_chunk.shape[1]
+        dyn = self.dynamics if dynamics_fn is None else dynamics_fn
         aux = init_qpos[..., :7]
         rep = self.representation.represent_qpos_qvel(init_qpos, init_qvel)
-        if init_foot_pos is None:
-            _, prev_foot_pos = self.fk.compute_body_and_foot(init_qpos)
-        else:
-            prev_foot_pos = init_foot_pos
 
-        qpos_l, qvel_l, body_l, foot_l, fvel_l, torque_l = [], [], [], [], [], []
+        qpos_l, qvel_l, torque_l = [], [], []
         curr_qpos, curr_qvel = init_qpos, init_qvel
 
         for h in range(H):
@@ -224,26 +221,66 @@ class G1WorldModel(nn.Module):
             q_targ = self.dynamics.proc(act_h)
             torque_h = self.compute_pd_torque(curr_qpos[..., 7:36], curr_qvel[..., 6:35], q_targ)
 
-            aux, rep = self.dynamics(rep, act_h, aux, use_bf16=use_bf16)
+            aux, rep = dyn(rep, act_h, aux, use_bf16=use_bf16)
             curr_qpos, curr_qvel = self.representation.reconstruct_qpos_qvel(aux, rep)
-            body_h, foot_h = self.fk.compute_body_and_foot(curr_qpos)
-            fvel_h = (foot_h - prev_foot_pos) / self.dt
-            prev_foot_pos = foot_h
 
             qpos_l.append(curr_qpos)
             qvel_l.append(curr_qvel)
-            body_l.append(body_h)
-            foot_l.append(foot_h)
-            fvel_l.append(fvel_h)
             torque_l.append(torque_h)
 
+        return (
+            curr_qpos,
+            curr_qvel,
+            torch.stack(qpos_l, dim=1),
+            torch.stack(qvel_l, dim=1),
+            torch.stack(torque_l, dim=1),
+        )
+
+    def rollout_chunk(
+        self,
+        init_qpos: torch.Tensor,
+        init_qvel: torch.Tensor,
+        action_chunk: torch.Tensor,
+        use_bf16: bool = True,
+        state_grad_hook: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        init_foot_pos: torch.Tensor | None = None,
+        dynamics_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
+        fk_fn: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, StepTrace]:
+        """Differentiable H-step rollout using single batched FK call."""
+        B, H, _ = action_chunk.shape
+        curr_qpos, curr_qvel, qpos_seq, qvel_seq, torque_seq = self.rollout_chunk_kinematics_free(
+            init_qpos,
+            init_qvel,
+            action_chunk,
+            use_bf16=use_bf16,
+            state_grad_hook=state_grad_hook,
+            dynamics_fn=dynamics_fn,
+        )
+        fk_callable = self.fk.compute_body_and_foot if fk_fn is None else fk_fn
+
+        if init_foot_pos is None:
+            all_q = torch.cat([init_qpos.unsqueeze(1), qpos_seq], dim=1)
+            all_body, all_foot = fk_callable(all_q.reshape(-1, 36))
+            all_body = all_body.reshape(B, H + 1, -1, 3)
+            all_foot = all_foot.reshape(B, H + 1, -1, 3)
+            body_seq = all_body[:, 1:]
+            foot_seq = all_foot[:, 1:]
+            foot_vel_seq = (all_foot[:, 1:] - all_foot[:, :-1]) / self.dt
+        else:
+            body_seq, foot_seq = fk_callable(qpos_seq.reshape(-1, 36))
+            body_seq = body_seq.reshape(B, H, -1, 3)
+            foot_seq = foot_seq.reshape(B, H, -1, 3)
+            prev_foot = torch.cat([init_foot_pos.unsqueeze(1), foot_seq[:, :-1]], dim=1)
+            foot_vel_seq = (foot_seq - prev_foot) / self.dt
+
         trace = StepTrace(
-            qpos=torch.stack(qpos_l, dim=1),
-            qvel=torch.stack(qvel_l, dim=1),
-            body_pos=torch.stack(body_l, dim=1),
-            foot_pos=torch.stack(foot_l, dim=1),
-            foot_vel=torch.stack(fvel_l, dim=1),
-            torque=torch.stack(torque_l, dim=1),
+            qpos=qpos_seq,
+            qvel=qvel_seq,
+            body_pos=body_seq,
+            foot_pos=foot_seq,
+            foot_vel=foot_vel_seq,
+            torque=torque_seq,
             action=action_chunk,
         )
         return curr_qpos, curr_qvel, trace

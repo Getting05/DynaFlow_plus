@@ -91,6 +91,7 @@ def _make_cosine_warmup_scheduler(
     total_steps: int,
     end_ratio: float,
 ) -> torch.optim.lr_scheduler.LambdaLR:
+    del base_lr
     warmup = max(1, min(warmup_steps, max(total_steps // 10, 1)))
     total = max(total_steps, warmup + 1)
 
@@ -194,6 +195,11 @@ class DynaFlowPlusWMTrainer:
         self.root = Path(project_root)
         self.device = resolve_device(cfg.train.device)
 
+        if self.device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+
         random.seed(cfg.train.seed)
         np.random.seed(cfg.train.seed)
         torch.manual_seed(cfg.train.seed)
@@ -224,6 +230,7 @@ class DynaFlowPlusWMTrainer:
             cfg=cfg.world_model,
             device=self.device,
             use_bf16=cfg.train.use_bf16,
+            use_torch_compile=cfg.train.use_torch_compile,
         )
 
         self.collector = RealSimCollector(
@@ -240,15 +247,20 @@ class DynaFlowPlusWMTrainer:
         self.target_value_net = copy.deepcopy(self.value_net).eval()
         self.target_value_net.requires_grad_(False)
 
+        self._policy_params = list(self.policy.parameters())
+        self._ema_params = list(self.ema_policy.parameters())
+        self._value_params = list(self.value_net.parameters())
+        self._target_value_params = list(self.target_value_net.parameters())
+
         self.policy_opt = torch.optim.AdamW(
-            self.policy.parameters(),
+            self._policy_params,
             lr=cfg.train.policy_lr,
             betas=(0.9, cfg.train.beta2),
             weight_decay=cfg.train.weight_decay,
             fused=(self.device.type == "cuda"),
         )
         self.value_opt = torch.optim.AdamW(
-            self.value_net.parameters(),
+            self._value_params,
             lr=cfg.train.value_lr,
             betas=(0.9, 0.99),
             weight_decay=1e-4,
@@ -288,10 +300,23 @@ class DynaFlowPlusWMTrainer:
             self.start_iter = int(ckpt["step"])
             print(f"[Trainer] Resumed from {resume_from} at step {self.start_iter}")
 
+        # Keep compiled callables separate from raw nn.Modules so state_dict() keys stay clean
         if cfg.train.use_torch_compile and self.device.type == "cuda":
-            self.world_model.dynamics.mlp = torch.compile(self.world_model.dynamics.mlp)
+            self._rollout_policy = torch.compile(self.policy)
+            self._collect_policy = torch.compile(self.ema_policy)
+            self._rollout_value = torch.compile(self.value_net)
+            self._rollout_target_value = torch.compile(self.target_value_net)
+            self._rollout_dynamics = torch.compile(self.world_model.dynamics)
+            self._rollout_fk = torch.compile(self.world_model.fk.compute_body_and_foot)
+        else:
+            self._rollout_policy = self.policy
+            self._collect_policy = self.ema_policy
+            self._rollout_value = self.value_net
+            self._rollout_target_value = self.target_value_net
+            self._rollout_dynamics = self.world_model.dynamics
+            self._rollout_fk = self.world_model.fk.compute_body_and_foot
 
-    def _fit_critic(self, out: dict[str, torch.Tensor]) -> float:
+    def _fit_critic(self, out: dict[str, torch.Tensor]) -> torch.Tensor:
         cfg = self.cfg
         obs_flat = out["obs_critic"].reshape(-1, out["obs_critic"].shape[-1])
         ref_flat = out["ref_critic"].reshape(-1, out["ref_critic"].shape[-1])
@@ -304,29 +329,29 @@ class DynaFlowPlusWMTrainer:
         use_M = mb_size * n_mb
 
         self.value_net.train()
-        losses: list[float] = []
+        losses: list[torch.Tensor] = []
         for _ in range(cfg.train.critic_updates_per_step):
             perm = torch.randperm(M, device=self.device)[:use_M].reshape(n_mb, mb_size)
             for b in range(n_mb):
                 idxs = perm[b]
-                pred = self.value_net(obs_flat[idxs], ref_flat[idxs])
+                pred = self._rollout_value(obs_flat[idxs], ref_flat[idxs])
                 w = valid_flat[idxs]
                 err = F.huber_loss(pred, targ_flat[idxs], reduction="none", delta=10.0)
                 loss = torch.sum(err * w) / torch.clamp(torch.sum(w), min=1.0)
 
                 self.value_opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.value_net.parameters(), max_norm=1.0)
+                torch.nn.utils.clip_grad_norm_(self._value_params, max_norm=1.0)
                 self.value_opt.step()
-                losses.append(float(loss.item()))
+                losses.append(loss.detach())
 
         tau = cfg.model.target_critic_tau
         with torch.no_grad():
-            for tp, p in zip(self.target_value_net.parameters(), self.value_net.parameters(), strict=True):
-                tp.mul_(1.0 - tau).add_(p, alpha=tau)
-        return float(sum(losses) / max(len(losses), 1))
+            torch._foreach_mul_(self._target_value_params, 1.0 - tau)
+            torch._foreach_add_(self._target_value_params, self._value_params, alpha=tau)
+        return torch.stack(losses).mean() if losses else torch.zeros((), device=self.device)
 
-    def _update_policy_and_critic(self) -> dict[str, float]:
+    def _update_policy_and_critic(self, return_host_metrics: bool = True) -> dict[str, float] | dict[str, torch.Tensor]:
         cfg = self.cfg
         self.policy.train()
         self.world_model.eval()
@@ -339,8 +364,8 @@ class DynaFlowPlusWMTrainer:
         clip_ids = starts["clip_id"]
 
         out = rollout_multi_chunk(
-            policy=self.policy,
-            value_fn=self.target_value_net,
+            policy=self._rollout_policy,
+            value_fn=self._rollout_target_value,
             world_model=self.world_model,
             motion_lib=self.motion_lib,
             cfg=cfg,
@@ -349,61 +374,69 @@ class DynaFlowPlusWMTrainer:
             init_prev_action=init_pa,
             start_frames=start_frames,
             clip_ids=clip_ids,
+            dynamics_fn=self._rollout_dynamics,
+            fk_fn=self._rollout_fk,
         )
 
         self.policy_opt.zero_grad(set_to_none=True)
         out["policy_loss"].backward()
 
-        for p in self.policy.parameters():
+        for p in self._policy_params:
             if p.grad is not None:
                 p.grad.data = torch.where(
                     torch.isfinite(p.grad.data), p.grad.data, torch.zeros_like(p.grad.data)
                 )
-        grad_norm = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_norm=cfg.train.grad_clip_norm)
+        grad_norm = torch.nn.utils.clip_grad_norm_(self._policy_params, max_norm=cfg.train.grad_clip_norm)
         if cfg.train.grad_clip_value > 0.0:
-            torch.nn.utils.clip_grad_value_(self.policy.parameters(), clip_value=cfg.train.grad_clip_value)
+            torch.nn.utils.clip_grad_value_(self._policy_params, clip_value=cfg.train.grad_clip_value)
         self.policy_opt.step()
 
-        v_loss = 0.0
         if cfg.train.use_value_bootstrap:
             v_loss = self._fit_critic(out)
+        else:
+            v_loss = torch.zeros((), device=self.device)
 
-        return {
-            "policy_loss": float(out["policy_loss"].item()),
-            "value_loss": float(v_loss),
-            "grad_norm": float(grad_norm.item()),
-            "cost_total": float(out["cost_total"].item()),
-            "cost_body_local": float(out["cost_body_local"].item()),
-            "cost_body_global": float(out["cost_body_global"].item()),
-            "cost_torque": float(out["cost_torque"].item()),
-            "cost_foot_slip": float(out["cost_foot_slip"].item()),
-            "cost_smooth": float(out["cost_smooth"].item()),
-            "mpjpe_mm": float(out["mpjpe_mm"].item()),
-            "g_mpjpe_mm": float(out["g_mpjpe_mm"].item()),
-            "valid_frac": float(out["env_valid"].float().mean().item()),
+        metrics_t = {
+            "policy_loss": out["policy_loss"].detach(),
+            "value_loss": v_loss.detach(),
+            "grad_norm": grad_norm.detach(),
+            "cost_total": out["cost_total"],
+            "cost_body_local": out["cost_body_local"],
+            "cost_body_global": out["cost_body_global"],
+            "cost_torque": out["cost_torque"],
+            "cost_foot_slip": out["cost_foot_slip"],
+            "cost_smooth": out["cost_smooth"],
+            "mpjpe_mm": out["mpjpe_mm"],
+            "g_mpjpe_mm": out["g_mpjpe_mm"],
+            "valid_frac": out["env_valid"].float().mean(),
         }
+        if not return_host_metrics:
+            return metrics_t
+        return {k: float(v.item()) for k, v in metrics_t.items()}
 
     def _update_ema(self, it: int) -> None:
         with torch.no_grad():
             if it < self.cfg.train.ema_start_iter:
-                for ep, p in zip(self.ema_policy.parameters(), self.policy.parameters(), strict=True):
-                    ep.copy_(p)
+                torch._foreach_copy_(self._ema_params, self._policy_params)
             else:
                 d = self.cfg.model.ema_decay
-                for ep, p in zip(self.ema_policy.parameters(), self.policy.parameters(), strict=True):
-                    ep.mul_(d).add_(p, alpha=1.0 - d)
+                torch._foreach_mul_(self._ema_params, d)
+                torch._foreach_add_(self._ema_params, self._policy_params, alpha=1.0 - d)
 
     def _warmup(self) -> None:
         cfg = self.cfg
         warmup_steps = max(int(cfg.train.warmup_collect_steps), int(cfg.world_model.horizon) + 1)
-        states, actions, sim_stats = self.collector.collect_steps(self.ema_policy, warmup_steps)
+        states, actions, sim_stats = self.collector.collect_steps(self._collect_policy, warmup_steps)
         self.wm_learner.update_normalization(states, actions)
 
         wm_metrics: dict[str, float] = {}
         if cfg.train.wm_warmup_updates > 0:
-            wm_metrics = self.wm_learner.update(self.replay_buffer, num_batches=cfg.train.wm_warmup_updates)
+            wm_metrics = self.wm_learner.update(
+                self.replay_buffer, num_batches=cfg.train.wm_warmup_updates, return_host_metrics=True
+            )  # type: ignore[assignment]
         print(
             f"[Warmup] collected={warmup_steps}x{self.collector.B} | "
+            f"cuda_graph={self.real_env._use_cuda_graph} | "
             f"wm_warmup_batches={cfg.train.wm_warmup_updates} | "
             f"wm_loss={wm_metrics.get('wm/loss_state', 0.0):.4f} | "
             f"sim_mpjpe={sim_stats['sim/mpjpe_mm']:.1f}mm",
@@ -414,7 +447,8 @@ class DynaFlowPlusWMTrainer:
         cfg = self.cfg
         print(
             f"[Trainer] Starting {cfg.train.experiment_name} | device={self.device} | "
-            f"sim_backend={self.real_env.backend} | run_dir={self.run_dir} | "
+            f"sim_backend={self.real_env.backend} (cuda_graph={self.real_env._use_cuda_graph}) | "
+            f"compile={cfg.train.use_torch_compile} | run_dir={self.run_dir} | "
             f"collect_envs={cfg.train.collect_num_envs}, policy_bs={cfg.train.policy_batch_size}, "
             f"n_chunks={cfg.train.n_chunks}, H={cfg.model.chunk_horizon}, "
             f"wm_H={cfg.world_model.horizon}, clips={self.motion_lib.num_clips}",
@@ -427,43 +461,51 @@ class DynaFlowPlusWMTrainer:
         t_start = time.time()
         t_last = t_start
         for it in range(self.start_iter + 1, cfg.train.total_iters + 1):
+            should_log = (it == self.start_iter + 1) or (it % cfg.train.log_interval == 0)
+
             states_c, actions_c, sim_stats = self.collector.collect_steps(
-                self.ema_policy, cfg.train.collect_steps_per_iter
+                self._collect_policy, cfg.train.collect_steps_per_iter
             )
             self.wm_learner.update_normalization(states_c, actions_c)
 
-            wm_metrics: dict[str, float] = {}
-            for _ in range(cfg.train.wm_updates_per_iter):
-                wm_metrics = self.wm_learner.update(self.replay_buffer)
+            wm_metrics: dict[str, float] | dict[str, torch.Tensor] = {}
+            for u_idx in range(cfg.train.wm_updates_per_iter):
+                is_last = u_idx == cfg.train.wm_updates_per_iter - 1
+                wm_metrics = self.wm_learner.update(
+                    self.replay_buffer, return_host_metrics=bool(should_log and is_last)
+                )
 
-            pol_metrics: dict[str, float] = {}
-            for _ in range(cfg.train.policy_updates_per_iter):
-                pol_metrics = self._update_policy_and_critic()
+            pol_metrics: dict[str, float] | dict[str, torch.Tensor] = {}
+            for u_idx in range(cfg.train.policy_updates_per_iter):
+                is_last = u_idx == cfg.train.policy_updates_per_iter - 1
+                pol_metrics = self._update_policy_and_critic(return_host_metrics=bool(should_log and is_last))
 
             self.policy_sched.step()
             self.value_sched.step()
             self._update_ema(it)
 
-            if it == self.start_iter + 1 or it % cfg.train.log_interval == 0:
+            if should_log:
+                wm_host = {k: float(v) for k, v in wm_metrics.items()}
+                pol_host = {k: float(v) for k, v in pol_metrics.items()}
                 now = time.time()
                 dt_log = now - t_last
                 t_last = now
                 steps_done = cfg.train.log_interval if it > self.start_iter + 1 else 1
                 ms_per_iter = 1000.0 * dt_log / steps_done
                 payload = {
-                    **{f"train/{k}": v for k, v in pol_metrics.items()},
-                    **wm_metrics,
+                    **{f"train/{k}": v for k, v in pol_host.items()},
+                    **wm_host,
                     **sim_stats,
                     "perf/ms_per_iter": ms_per_iter,
                 }
                 self.logger.log_dict(payload, it)
                 print(
                     f"[Iter {it:6d}/{cfg.train.total_iters}] "
-                    f"loss={pol_metrics['policy_loss']:.3f} v_loss={pol_metrics['value_loss']:.3f} "
-                    f"wm_loss={wm_metrics.get('wm/loss_state', 0.0):.4f} "
-                    f"imag_mpjpe={pol_metrics['mpjpe_mm']:.1f}mm "
+                    f"loss={pol_host['policy_loss']:.3f} v_loss={pol_host['value_loss']:.3f} "
+                    f"wm_loss={wm_host.get('wm/loss_state', 0.0):.4f} "
+                    f"imag_mpjpe={pol_host['mpjpe_mm']:.1f}mm "
                     f"sim_mpjpe={sim_stats['sim/mpjpe_mm']:.1f}mm "
-                    f"gnorm={pol_metrics['grad_norm']:.2f} "
+                    f"gnorm={pol_host['grad_norm']:.2f} "
                     f"term={sim_stats['sim/term_rate']:.3f} ({ms_per_iter:.1f}ms/it)",
                     flush=True,
                 )

@@ -63,7 +63,7 @@ train:
   detach_future_chunks: true
   state_grad_decay: 1.0
   use_bf16: true
-  use_torch_compile: false
+  use_torch_compile: true
   max_episode_steps: 500
   term_height_err: 0.35
   term_tilt_deg: 60.0
