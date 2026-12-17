@@ -1,0 +1,60 @@
+sim:
+  scene_xml: assets/g1/scene.xml
+  sim_dt: 0.005
+  control_dt: 0.02
+  n_substeps: 4
+  action_clip: 1.0
+
+data:
+  train_cache: data/amass_train_50hz.npz
+  eval_cache: data/lafan1_50hz.npz
+  kp_lookahead_steps: 7
+  critic_lookahead_offsets: [0, 2, 5, 10, 15, 25, 35, 45]
+  bin_frames: 50
+
+model:
+  chunk_horizon: 5
+  flow_state_dim: 73
+  obs_dim: 97
+  cond_dim: 42
+  act_dim: 29
+  d_model: 512
+  n_heads: 8
+  depth: 6
+  value_hidden_dims: [1024, 512, 256]
+  ema_decay: 0.995
+  target_critic_tau: 0.05
+
+train:
+  experiment_name: dynaflow_plus_amass_no_value
+  output_dir: checkpoints
+  seed: 42
+  num_envs: 512
+  n_chunks: 4
+  advance_steps: 5
+  max_episode_steps: 500
+  term_height_err: 0.35
+  term_tilt_deg: 60.0
+  use_value_bootstrap: false
+  use_window_continuation: true
+  use_return_sampler: true
+  gamma: 0.99
+  gae_lambda: 0.95
+  kp_drop_prob: 0.5
+  p_uncond: 0.1
+  p_full: 0.1
+  policy_lr: 3.0e-4
+  value_lr: 5.0e-4
+  weight_decay: 1.0e-4
+  beta2: 0.95
+  grad_clip_norm: 10.0
+  grad_clip_value: 1.0
+  critic_updates_per_step: 5
+  critic_minibatches: 4
+  total_iters: 6000
+  warmup_iters: 500
+  ema_start_iter: 500
+  log_interval: 100
+  eval_interval: 2000
+  save_interval: 1500
+  init_state_noise: 0.01

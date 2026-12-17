@@ -1,0 +1,29 @@
+# Python / packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+/.venv/
+/.pytest_cache/
+
+# JAX / XLA caches
+/.jax_cache/
+
+# Large data, checkpoints, logs, and outputs
+/data/
+/checkpoints/
+/outputs/
+/logs/
+*.pkl
+*.npz
+*.mp4
+*.ckpt
+*.pt
+*.pth
+
+# OS / editor artifacts
+.DS_Store
+.vscode/
+.idea/
